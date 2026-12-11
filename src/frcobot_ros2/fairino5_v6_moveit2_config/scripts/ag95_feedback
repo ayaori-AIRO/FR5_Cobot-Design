@@ -1,0 +1,62 @@
+#!/usr/bin/python3
+"""Publish the measured AG95 opening as the driving joint of its URDF linkage."""
+import time
+
+import rclpy
+from fairino_msgs.srv import RemoteCmdInterface
+from rclpy.node import Node
+from sensor_msgs.msg import JointState
+
+
+def joint_angle(reply):
+    status, fault, position = map(int, reply.split(','))
+    if status or fault or not 0 <= position <= 100:
+        raise ValueError(f"invalid gripper feedback: {reply}")
+    # Mirror the reported travel into the AG95 model (0 rad open, 0.93 rad closed).
+    return 0.93 * (100 - position) / 100
+
+
+class GripperFeedback(Node):
+    def __init__(self):
+        super().__init__('ag95_feedback')
+        self.client = self.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
+        self.publisher = self.create_publisher(JointState, '/joint_states', 10)
+        self.pending = None
+        self.create_timer(0.1, self.poll)
+
+    def poll(self):
+        if self.pending is not None:
+            if self.pending.done():
+                try:
+                    angle = joint_angle(self.pending.result().cmd_res)
+                except (RuntimeError, ValueError) as error:
+                    self.get_logger().warning(str(error), throttle_duration_sec=5)
+                else:
+                    msg = JointState()
+                    msg.header.stamp = self.get_clock().now().to_msg()
+                    msg.name = ['ag95_left_outer_knuckle_joint']
+                    msg.position = [angle]
+                    self.publisher.publish(msg)
+            elif time.monotonic() - self.sent < 1.0:
+                return
+            else:
+                self.client.remove_pending_request(self.pending)
+                self.get_logger().warning('Gripper feedback timeout', throttle_duration_sec=5)
+            self.pending = None
+        if self.client.service_is_ready():
+            self.sent = time.monotonic()
+            self.pending = self.client.call_async(RemoteCmdInterface.Request(cmd_str='GetGripperCurPosition()'))
+        else:
+            self.get_logger().warning('Waiting for FR5 gripper feedback service', throttle_duration_sec=5)
+
+
+if __name__ == '__main__':
+    rclpy.init()
+    node = GripperFeedback()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

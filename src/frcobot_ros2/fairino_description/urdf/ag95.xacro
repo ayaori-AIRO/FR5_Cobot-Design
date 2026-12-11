@@ -1,0 +1,65 @@
+<?xml version="1.0"?>
+<robot xmlns:xacro="http://www.ros.org/wiki/xacro">
+    <!-- Parts and zero-joint transforms from dh_ag95_description. -->
+    <xacro:macro name="ag95_part" params="mesh xyz rpy material">
+        <visual>
+            <origin xyz="${xyz}" rpy="${rpy}"/>
+            <geometry><mesh filename="package://fairino_description/meshes/dh_ag95/visual/${mesh}.stl" scale="0.001 0.001 0.001"/></geometry>
+            <material name="${material}"/>
+        </visual>
+        <collision>
+            <origin xyz="${xyz}" rpy="${rpy}"/>
+            <geometry><mesh filename="package://fairino_description/meshes/dh_ag95/collision/${mesh}.stl" scale="0.001 0.001 0.001"/></geometry>
+        </collision>
+    </xacro:macro>
+
+    <!-- Pivots expressed in the mounting frame (dh_ag95_description geometry). -->
+    <xacro:macro name="ag95_fingers" params="side sign">
+        <xacro:property name="link" value="ag95_${side}"/>
+        <xacro:property name="yaw" value="${0 if sign == 1 else pi}"/>
+        <link name="${link}_outer_knuckle">
+            <xacro:ag95_part mesh="outer_knuckle" xyz="-0.036673 0.00875 -0.098336" rpy="0 0 0" material="ag95_black"/>
+        </link>
+        <joint name="${link}_outer_knuckle_joint" type="revolute">
+            <parent link="ag95_base_link"/><child link="${link}_outer_knuckle"/>
+            <origin xyz="${sign*0.036673} ${-sign*0.00875} 0.098336" rpy="0 ${-44.691*pi/180} ${yaw}"/>
+            <axis xyz="0 -1 0"/><limit lower="0" upper="0.93" velocity="2.1" effort="50"/>
+            <xacro:if value="${sign == -1}"><mimic joint="ag95_left_outer_knuckle_joint"/></xacro:if>
+        </joint>
+        <link name="${link}_inner_knuckle">
+            <xacro:ag95_part mesh="inner_knuckle" xyz="-0.016 0.0254 -0.10586" rpy="0 0 0" material="ag95_black"/>
+        </link>
+        <joint name="${link}_inner_knuckle_joint" type="revolute">
+            <parent link="ag95_base_link"/><child link="${link}_inner_knuckle"/>
+            <origin xyz="${sign*0.016} ${-sign*0.0254} 0.10586" rpy="0 ${(90-44.691)*pi/180} ${yaw}"/>
+            <axis xyz="0 -1 0"/><limit lower="0" upper="0.93" velocity="2.1" effort="50"/>
+            <mimic joint="ag95_left_outer_knuckle_joint"/>
+        </joint>
+        <link name="${link}_finger">
+            <xacro:ag95_part mesh="finger" xyz="-0.091673 0.00875 -0.098336" rpy="0 0 0" material="ag95_black"/>
+            <xacro:ag95_part mesh="finger_pad" xyz="-0.091673 0.00875 -0.098336" rpy="0 0 0" material="ag95_metal"/>
+        </link>
+        <joint name="${link}_finger_joint" type="revolute">
+            <parent link="${link}_outer_knuckle"/><child link="${link}_finger"/>
+            <origin xyz="0.055 0 0" rpy="0 ${44.691*pi/180} 0"/>
+            <axis xyz="0 1 0"/><limit lower="0" upper="0.93" velocity="2.1" effort="50"/>
+            <mimic joint="ag95_left_outer_knuckle_joint"/>
+        </joint>
+    </xacro:macro>
+
+    <xacro:macro name="fr5_ag95" params="parent">
+        <material name="ag95_black"><color rgba="0.1 0.1 0.1 1"/></material>
+        <material name="ag95_metal"><color rgba="0.79 0.82 0.93 1"/></material>
+        <link name="ag95_base_link">
+            <xacro:ag95_part mesh="base_link" xyz="0 0 0" rpy="0 0 0" material="ag95_metal"/>
+            <xacro:ag95_part mesh="gripper_body" xyz="0 0 0" rpy="0 0 0" material="ag95_black"/>
+        </link>
+        <xacro:ag95_fingers side="left" sign="1"/>
+        <xacro:ag95_fingers side="right" sign="-1"/>
+        <joint name="ag95_mount_joint" type="fixed">
+            <parent link="${parent}"/>
+            <child link="ag95_base_link"/>
+            <origin xyz="0 0 0" rpy="0 0 0"/>
+        </joint>
+    </xacro:macro>
+</robot>

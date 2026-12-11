@@ -5,6 +5,22 @@
     <!-- Import fairino5_v6_robot urdf file -->
     <xacro:include filename="$(find fairino_description)/urdf/fairino5_v6.urdf" />
 
+    <!-- Base center in tabletop STL coordinates: 310 mm left and 210 mm inward
+         from the front-right top corner (900, -600, 785) mm. Base +Y points toward table -X. -->
+    <link name="worktable_link">
+        <visual>
+            <geometry>
+                <mesh filename="package://fairino_description/meshes/worktable/table_only_rviz.stl" scale="0.001 0.001 0.001"/>
+            </geometry>
+            <material name="worktable_aluminum"><color rgba="0.65 0.67 0.69 1"/></material>
+        </visual>
+    </link>
+    <joint name="worktable_joint" type="fixed">
+        <parent link="base_link"/>
+        <child link="worktable_link"/>
+        <origin xyz="0.390 0.590 -0.785" rpy="0 0 -1.5707963267948966"/>
+    </joint>
+
     <!-- The controller flange is 100 mm along wrist3 Z (verified against 24 joint/flange poses). -->
     <link name="fairino_flange"/>
     <joint name="fairino_flange_joint" type="fixed">
@@ -12,6 +28,9 @@
         <child link="fairino_flange"/>
         <origin xyz="0 0 0.100" rpy="0 0 0"/>
     </joint>
+
+    <xacro:include filename="$(find fairino_description)/urdf/ag95.xacro"/>
+    <xacro:fr5_ag95 parent="fairino_flange"/>
 
     <!-- D435i 332322073999, wrist_handeye_a48ag3s7.
          flange_T_screw = flange_T_color_optical * inverse(wrist_link_T_color_optical)
@@ -23,9 +42,15 @@
 
     <!-- Fixed D435i 263622079687. The mount pose accounts for the measured
          loading_box_link to color optical TF and the tripod screw offset. -->
+    <xacro:property name="loading_mount_x" value="0.04530114"/>
+    <xacro:property name="loading_mount_y" value="0.97823580"/>
+    <xacro:property name="loading_mount_z" value="0.48143963"/>
     <xacro:sensor_d435i parent="base_link" name="loading_box" use_nominal_extrinsics="false">
-        <origin xyz="0.04530114 0.97823580 0.48143963" rpy="0.02262676 0.78163342 -1.59381275"/>
+        <origin xyz="${loading_mount_x} ${loading_mount_y} ${loading_mount_z}" rpy="0.02262676 0.78163342 -1.59381275"/>
     </xacro:sensor_d435i>
+
+    <xacro:include filename="$(find fairino_description)/urdf/loading_box_camera_stand.xacro"/>
+    <xacro:loading_box_camera_stand parent="base_link" mount_x="${loading_mount_x}" mount_y="${loading_mount_y}" mount_z="${loading_mount_z}"/>
 
     <!-- Import control_xacro -->
     <xacro:include filename="fairino5_v6_robot.ros2_control.xacro" />
