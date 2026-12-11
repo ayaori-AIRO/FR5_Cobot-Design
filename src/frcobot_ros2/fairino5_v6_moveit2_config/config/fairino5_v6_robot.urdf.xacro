@@ -5,6 +5,22 @@
     <!-- Import fairino5_v6_robot urdf file -->
     <xacro:include filename="$(find fairino_description)/urdf/fairino5_v6.urdf" />
 
+    <!-- The controller flange is 100 mm along wrist3 Z (verified against 24 joint/flange poses). -->
+    <link name="fairino_flange"/>
+    <joint name="fairino_flange_joint" type="fixed">
+        <parent link="wrist3_link"/>
+        <child link="fairino_flange"/>
+        <origin xyz="0 0 0.100" rpy="0 0 0"/>
+    </joint>
+
+    <!-- D435i 332322073999, wrist_handeye_a48ag3s7.
+         flange_T_screw = flange_T_color_optical * inverse(wrist_link_T_color_optical)
+                          * inverse(screw_T_wrist_link). Internal TF comes from the driver. -->
+    <xacro:include filename="$(find realsense2_description)/urdf/_d435i.urdf.xacro"/>
+    <xacro:sensor_d435i parent="fairino_flange" name="wrist" use_nominal_extrinsics="false">
+        <origin xyz="0.00049829 -0.06346011 -0.05767672" rpy="-1.45887693 -1.55268707 3.03595200"/>
+    </xacro:sensor_d435i>
+
     <!-- Import control_xacro -->
     <xacro:include filename="fairino5_v6_robot.ros2_control.xacro" />
 

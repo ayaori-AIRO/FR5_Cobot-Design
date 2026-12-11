@@ -155,44 +155,64 @@ def solve(samples):
     return transform(r, t)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, fixed_camera=False, result_dir=None):
+    camera = "loading_box" if fixed_camera else "wrist"
+    color_topic = f"/camera/{camera}/color/"
+    run_name = "loading_box_handeye" if fixed_camera else "wrist_handeye"
+    description = "Calibrate a fixed loading-box camera with a flange-mounted ChArUco board." if fixed_camera else __doc__
+    parser = argparse.ArgumentParser(description=description)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--auto', action='store_true',
-                       help='Generate and capture 24 poses around the current wrist pose after pressing A')
+                       help='Collect 24 valid samples from candidate poses around the current wrist pose after pressing A')
     modes.add_argument('--replay', metavar='samples.jsonl',
                         help='Replay previously taught joint poses via MoveIt after pressing A')
     args = parser.parse_args()
     targets = []
     if args.auto or args.replay:
         from handeye_motion import Replay, automatic_targets, load_targets
+    if fixed_camera and (args.auto or args.replay):
+        from profile_scene import ProfileAwareReplay, load_scene
+        scene_file = Path(__file__).resolve().parents[1] / "loading_box" / "profile_scene.json"
+        try:
+            scene = load_scene(scene_file)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            parser.error(f"Loading-box collision geometry required: {error}")
     if args.replay:
         targets = load_targets(args.replay)
     rclpy.init()
-    node = rclpy.create_node("wrist_handeye_capture")
+    node = rclpy.create_node(run_name + "_capture")
     feedback = FlangeFeedback(node.get_clock(), use_rpc=bool(args.auto or args.replay))
-    replay = Replay(node, feedback) if args.auto or args.replay else None
+    replay = None
+    if args.auto or args.replay:
+        replay = ProfileAwareReplay(node, feedback, scene) if fixed_camera else Replay(node, feedback)
     pool = ThreadPoolExecutor(max_workers=1) if replay else None
     moving = None
     arrival_ns = None
+    target_index = 0
+    pending = deque()
+    skipped = []
+    pass_start_count = 0
     latest = {}
     for name, kind in [('image_raw', Image), ('camera_info', CameraInfo)]:
-        node.create_subscription(kind, '/camera/wrist/color/' + name,
+        node.create_subscription(kind, color_topic + name,
                                  lambda msg, k=name: latest.update({k: msg}), qos_profile_sensor_data)
     worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
     worker.start()
     board = cv2.aruco.CharucoBoard((7, 5), .035, .025,
                                    cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250))
     detector = cv2.aruco.CharucoDetector(board)
-    result_dir = Path(__file__).resolve().parent / "result" / "eye_in_hand"
+    if result_dir is None:
+        result_dir = Path(__file__).resolve().parent / "result"
     result_dir.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="wrist_handeye_", dir=result_dir))
+    folder = Path(tempfile.mkdtemp(prefix=run_name + "_", dir=result_dir))
     samples = []
     title = "Wrist D435i / FR5 flange - SPACE capture / C solve / Q quit"
     status = "A: start taught route / Q: stop" if replay else "Hold robot still before capture"
     if args.auto:
         title = "FR5 auto hand-eye / A start / Q stop"
         status = "Center board, then press A: automatic 24-pose capture"
+    if fixed_camera:
+        title = "Loading box D435i / " + ("A start / Q stop" if replay else "SPACE capture / C solve / Q quit")
     print(folder, flush=True)
     next_notice = time.monotonic() + 3
     try:
@@ -201,15 +221,18 @@ def main():
             if msg is None or info is None:
                 if time.monotonic() >= next_notice:
                     missing = [name for name in ('image_raw', 'camera_info') if name not in latest]
-                    print("손목 카메라 입력 대기 중: /camera/wrist/color/ " + ", ".join(missing), flush=True)
-                    if node.count_publishers('/camera/wrist/color/image_raw') == 0:
-                        print("다른 ROS 2 터미널에서 실행하세요:\n"
-                              "ros2 launch realsense2_camera rs_launch.py camera_name:=wrist "
-                              "serial_no:=_332322073999 enable_depth:=false "
+                    print(f"카메라 입력 대기 중: {color_topic} " + ", ".join(missing), flush=True)
+                    if node.count_publishers(color_topic + 'image_raw') == 0:
+                        serial = "263622079687" if fixed_camera else "332322073999"
+                        print(f"ros2 launch realsense2_camera rs_launch.py camera_name:={camera} "
+                              f"serial_no:=_{serial} enable_depth:=false "
                               "rgb_camera.color_profile:=640x480x30", flush=True)
                     next_notice = time.monotonic() + 30
                 time.sleep(.05)
                 continue
+            if fixed_camera and (msg.header.frame_id != "loading_box_color_optical_frame"
+                                 or info.header.frame_id != msg.header.frame_id):
+                raise ValueError("Expected loading_box_color_optical_frame for both the image and camera info")
             if msg.encoding != 'rgb8' or info.distortion_model != 'plumb_bob':
                 raise RuntimeError(f"Unsupported camera model: {msg.encoding}, {info.distortion_model}")
             raw = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
@@ -217,7 +240,7 @@ def main():
             corners, ids, _, _ = detector.detectBoard(frame)
             count = 0 if ids is None else len(ids)
             pose = None
-            enough_corners = count == 24 if args.auto else count >= 6
+            enough_corners = count >= 6
             if enough_corners and not board.checkCharucoCornersCollinear(ids):
                 obj, img = board.matchImagePoints(corners, ids)
                 k, d = np.reshape(info.k, (3, 3)), np.asarray(info.d)
@@ -235,6 +258,7 @@ def main():
             key = cv2.waitKey(10) & 255
             if key == ord('q') or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 break
+            skip_pose = False
             if replay:
                 if key == ord('a') and moving is None and arrival_ns is None and not samples:
                     if pose is None or abs((node.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds) > 1e9:
@@ -247,9 +271,10 @@ def main():
                             status = str(error)
                             print(status, flush=True)
                             continue
+                    pending = deque(range(1, len(targets)))
                     moving = pool.submit(replay.visit, targets[0], first=True)
                 if moving is not None:
-                    status = f"MoveIt: pose {len(samples)+1}/{len(targets)} (Q: stop)"
+                    status = f"MoveIt: pose {target_index+1}/{len(targets)} (Q: stop)"
                     if moving.done():
                         try:
                             moving.result()
@@ -264,10 +289,18 @@ def main():
                     if not args.auto and node.get_clock().now().nanoseconds - arrival_ns > 5_000_000_000:
                         print(f"Replay stopped before capture: {status}", flush=True)
                         break
-                    if Time.from_msg(msg.header.stamp).nanoseconds > arrival_ns + 400_000_000 and pose is not None:
+                    now_ns = node.get_clock().now().nanoseconds
+                    image_ns = Time.from_msg(msg.header.stamp).nanoseconds
+                    if args.auto and now_ns - arrival_ns > 2_000_000_000 and abs(now_ns - image_ns) > 1_000_000_000:
+                        print("Camera stream stale; stopping automatic motion", flush=True)
+                        break
+                    if image_ns > arrival_ns + 400_000_000 and pose is not None:
                         key = 32
+                    elif args.auto and image_ns - arrival_ns >= 1_500_000_000:
+                        status = f"Skipping pose {target_index+1}: no valid board pose"
+                        skip_pose = True
                     else:
-                        status = "Waiting here for 24/24 corners and a valid pose" if args.auto else "Waiting for fresh ChArUco detection"
+                        status = "Waiting for fresh ChArUco detection"
             if key == 32 and pose is not None:
                 stamp = Time.from_msg(msg.header.stamp)
                 if abs((node.get_clock().now()-stamp).nanoseconds) > 1e9:
@@ -279,7 +312,7 @@ def main():
                     status = str(exc)
                     print(status, flush=True)
                     continue
-                if replay and not np.allclose(joints, targets[len(samples)], atol=.01, rtol=0):
+                if replay and not np.allclose(joints, targets[target_index], atol=.01, rtol=0):
                     print("Replay stopped: physical pose differs from target", flush=True)
                     break
                 duplicate = False
@@ -291,48 +324,65 @@ def main():
                         print(status, flush=True)
                         duplicate = True
                         break
-                if duplicate:
+                if duplicate and not args.auto:
                     continue
-                record = dict(joints_rad=joints.tolist(), parent='fairino_flange', pose_source=feedback.source, stamp_ns=stamp.nanoseconds, base_T_wrist=wrist.tolist(),
-                              color_T_board=pose.tolist(), rms_px=float(rms), corners=count)
-                with (folder/'samples.jsonl').open('a') as out:
-                    print(json.dumps(record), file=out)
-                samples.append((wrist, pose))
-                status = f"Saved sample {len(samples)}"
-                print(status, flush=True)
-                if replay:
-                    arrival_ns = None
-                    if len(samples) < len(targets):
-                        moving = pool.submit(replay.visit, targets[len(samples)], local_path=args.auto)
-                    else:
-                        key = ord('c')
+                skip_pose = duplicate
+                if not duplicate:
+                    record = dict(joints_rad=joints.tolist(), parent='fairino_flange', pose_source=feedback.source, stamp_ns=stamp.nanoseconds, base_T_wrist=wrist.tolist(),
+                                  color_T_board=pose.tolist(), rms_px=float(rms), corners=count)
+                    with (folder/'samples.jsonl').open('a') as out:
+                        print(json.dumps(record), file=out)
+                    samples.append((wrist, pose))
+                    status = f"Saved sample {len(samples)}"
+                    print(status, flush=True)
+            if replay and (skip_pose or key == 32):
+                arrival_ns = None
+                if skip_pose:
+                    print(status, flush=True)
+                    skipped.append(target_index)
+                goal_count = 24 if args.auto else len(targets)
+                if len(samples) == goal_count:
+                    key = ord('c')
+                else:
+                    if not pending:
+                        if not skipped or len(samples) == pass_start_count:
+                            print(f"Collection incomplete: {len(samples)}/{goal_count}; no further valid viewpoints", flush=True)
+                            break
+                        pending.extend(skipped)
+                        skipped.clear()
+                        pass_start_count = len(samples)
+                    target_index = pending.popleft()
+                    moving = pool.submit(replay.visit, targets[target_index], local_path=args.auto)
             if key == ord('c'):
                 if len(samples) < 12:
                     status = "Collect 12 or more poses"
                     continue
                 try:
-                    trial = solve(samples[:-1])
-                    reference = np.stack([w @ trial @ b for w,b in samples[:-1]])
-                    w,b = samples[-1]
+                    # For a fixed camera, inv(base_T_flange) @ base_T_camera @ camera_T_board
+                    # is the constant flange_T_board. Reuse the moving-camera solve on inverse poses.
+                    observations = [(np.linalg.inv(w), b) for w, b in samples] if fixed_camera else samples
+                    trial = solve(observations[:-1])
+                    reference = np.stack([w @ trial @ b for w,b in observations[:-1]])
+                    w,b = observations[-1]
                     held = w @ trial @ b
                     mm = 1000*np.linalg.norm(held[:3,3]-reference[:,:3,3].mean(axis=0))
                     mean = Rotation.from_matrix(reference[:,:3,:3]).mean()
                     deg = (mean.inv()*Rotation.from_matrix(held[:3,:3])).magnitude()*180/np.pi
-                    result = solve(samples)
+                    result = solve(observations)
                 except (ValueError, cv2.error) as error:
                     status = str(error)
                     if replay:
                         print(f"Calibration failed: {error}", flush=True)
                         break
                     continue
-                data = dict(parent='fairino_flange', child=msg.header.frame_id, units='m',
+                data = dict(parent='base_link' if fixed_camera else 'fairino_flange', child=msg.header.frame_id, units='m',
                             parent_T_child=result.tolist(), samples=len(samples),
                             last_pose_holdout_mm=float(mm), last_pose_holdout_deg=float(deg))
                 payload = json.dumps(data, indent=2)
                 (folder / 'result.json').write_text(payload)
-                pending = folder / 'latest.tmp'
-                pending.write_text(payload)
-                pending.replace(result_dir / 'result.json')
+                latest_file = folder / 'latest.tmp'
+                latest_file.write_text(payload)
+                latest_file.replace(result_dir / 'result.json')
                 status = f"Result saved; holdout {mm:.1f} mm / {deg:.2f} deg"
                 print(status, flush=True)
                 if args.auto:

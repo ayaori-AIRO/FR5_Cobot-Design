@@ -21,6 +21,11 @@ def automatic_targets(center):
         (-12, 4), (-12, 0), (-6, 0), (-12, -4), (-9, -8), (-6, -14),
         (0, -14), (0, -7), (6, -7), (6, -14), (9, -8), (12, -4),
     ]
+    # Reserve viewpoints inside the same wrist limits for missed detections.
+    offsets_deg.extend([(12, -10), (12, -14), (6, -4), (2, -4),
+                        (-3, -10), (-12, -10), (-12, -14), (-6, -4),
+                        (-3, 4), (-12, 10), (-12, 14), (-3, 10),
+                        (3, 10), (12, 14), (12, 10), (6, 4)])
     targets = np.tile(center, (len(offsets_deg), 1))
     targets[:, 4:6] += np.deg2rad(offsets_deg)
     return targets
