@@ -170,13 +170,8 @@ def main(*, fixed_camera=False, result_dir=None):
     targets = []
     if args.auto or args.replay:
         from handeye_motion import Replay, automatic_targets, load_targets
-    if fixed_camera and (args.auto or args.replay):
-        from profile_scene import ProfileAwareReplay, load_scene
-        scene_file = Path(__file__).resolve().parents[1] / "loading_box" / "profile_scene.json"
-        try:
-            scene = load_scene(scene_file)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            parser.error(f"Loading-box collision geometry required: {error}")
+    if fixed_camera and args.replay:
+        from profile_scene import ProfileAwareReplay
     if args.replay:
         targets = load_targets(args.replay)
     rclpy.init()
@@ -184,7 +179,7 @@ def main(*, fixed_camera=False, result_dir=None):
     feedback = FlangeFeedback(node.get_clock(), use_rpc=bool(args.auto or args.replay))
     replay = None
     if args.auto or args.replay:
-        replay = ProfileAwareReplay(node, feedback, scene) if fixed_camera else Replay(node, feedback)
+        replay = ProfileAwareReplay(node, feedback) if fixed_camera and args.replay else Replay(node, feedback)
     pool = ThreadPoolExecutor(max_workers=1) if replay else None
     moving = None
     arrival_ns = None
@@ -213,6 +208,8 @@ def main(*, fixed_camera=False, result_dir=None):
         status = "Center board, then press A: automatic 24-pose capture"
     if fixed_camera:
         title = "Loading box D435i / " + ("A start / Q stop" if replay else "SPACE capture / C solve / Q quit")
+    if fixed_camera and args.auto:
+        status = "Check clearance: J5 +/-6 deg, J6 +/-7 deg; A start / Q stop"
     print(folder, flush=True)
     next_notice = time.monotonic() + 3
     try:
@@ -266,7 +263,11 @@ def main(*, fixed_camera=False, result_dir=None):
                         continue
                     if args.auto:
                         try:
-                            targets = automatic_targets(replay.measured())
+                            center = replay.measured()
+                            targets = automatic_targets(center)
+                            if fixed_camera:
+                                targets = center + .5 * (targets - center)
+                                replay.sweep_center = center.copy()
                         except ValueError as error:
                             status = str(error)
                             print(status, flush=True)
@@ -319,7 +320,7 @@ def main(*, fixed_camera=False, result_dir=None):
                 for index, (prior, _) in enumerate(samples, 1):
                     mm = 1000 * np.linalg.norm(wrist[:3, 3] - prior[:3, 3])
                     deg = np.rad2deg(Rotation.from_matrix(prior[:3, :3].T @ wrist[:3, :3]).magnitude())
-                    if mm < 5 and deg < np.rad2deg(.05):
+                    if mm < 5 and deg < (1.4 if fixed_camera and args.auto else np.rad2deg(.05)):
                         status = f"Duplicate #{index}: {mm:.1f} mm / {deg:.2f} deg"
                         print(status, flush=True)
                         duplicate = True

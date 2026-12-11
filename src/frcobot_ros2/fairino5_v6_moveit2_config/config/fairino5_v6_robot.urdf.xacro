@@ -21,6 +21,12 @@
         <origin xyz="0.00049829 -0.06346011 -0.05767672" rpy="-1.45887693 -1.55268707 3.03595200"/>
     </xacro:sensor_d435i>
 
+    <!-- Fixed D435i 263622079687. The mount pose accounts for the measured
+         loading_box_link to color optical TF and the tripod screw offset. -->
+    <xacro:sensor_d435i parent="base_link" name="loading_box" use_nominal_extrinsics="false">
+        <origin xyz="0.04530114 0.97823580 0.48143963" rpy="0.02262676 0.78163342 -1.59381275"/>
+    </xacro:sensor_d435i>
+
     <!-- Import control_xacro -->
     <xacro:include filename="fairino5_v6_robot.ros2_control.xacro" />
 

@@ -44,7 +44,7 @@ def load_targets(path):
     return targets
 
 
-def plan_request(start, target):
+def plan_request(start, target, scaling=.05):
     req = GetMotionPlan.Request()
     motion = req.motion_plan_request
     motion.group_name = 'fairino5_v6_group'
@@ -53,8 +53,8 @@ def plan_request(start, target):
     motion.start_state.joint_state.position = start.tolist()
     motion.allowed_planning_time = 5.
     motion.num_planning_attempts = 3
-    motion.max_velocity_scaling_factor = .05
-    motion.max_acceleration_scaling_factor = .05
+    motion.max_velocity_scaling_factor = scaling
+    motion.max_acceleration_scaling_factor = scaling
     goal = Constraints()
     for name, value in zip(JOINTS, target):
         goal.joint_constraints.append(JointConstraint(joint_name=name, position=float(value),
@@ -71,6 +71,7 @@ class Replay:
         self.plan = node.create_client(GetMotionPlan, '/plan_kinematic_path')
         self.execute = ActionClient(node, ExecuteTrajectory, '/execute_trajectory')
         self.last_state = None
+        self.sweep_center = None
         from sensor_msgs.msg import JointState
         from rclpy.qos import qos_profile_sensor_data
         self.subscription = node.create_subscription(JointState, '/joint_states', self.on_state, qos_profile_sensor_data)
@@ -118,7 +119,8 @@ class Replay:
             return
         if first:
             raise ValueError("Start at the first taught joint pose (within 0.005 rad)")
-        response = self.wait(self.plan.call_async(plan_request(start, target)), 10.).motion_plan_response
+        scaling = .02 if self.sweep_center is not None else .05
+        response = self.wait(self.plan.call_async(plan_request(start, target, scaling)), 10.).motion_plan_response
         if response.error_code.val != MoveItErrorCodes.SUCCESS:
             raise ValueError(f"MoveIt planning failed: {response.error_code.val}")
         trajectory = response.trajectory
@@ -132,6 +134,11 @@ class Replay:
         if local_path:
             # Do not execute a planner detour outside this small joint-space sweep.
             path = np.array([point.positions for point in jt.points])[:, indices]
+            if self.sweep_center is not None:
+                # Bound every planned waypoint relative to the original measured pose.
+                limits = np.deg2rad([.3, .3, .3, .3, 6.3, 7.3])
+                if np.any(np.abs(path - self.sweep_center) > limits):
+                    raise ValueError("Trajectory leaves loading-box calibration joint limits")
             margin = np.deg2rad(1)
             if (not np.isfinite(path).all() or (path < np.minimum(start, target) - margin).any()
                     or (path > np.maximum(start, target) + margin).any()):
