@@ -1,0 +1,49 @@
+#!/usr/bin/python3
+"""RViz-only height registration for the wrist D435i in the taught downward pose."""
+import rclpy
+from geometry_msgs.msg import TransformStamped
+from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import PointCloud2
+from tf2_ros import StaticTransformBroadcaster
+
+
+class WristCloudDisplay(Node):
+    def __init__(self):
+        super().__init__('wrist_cloud_display')
+        self.frame = 'wrist_depth_table_display'
+        tf = TransformStamped()
+        tf.header.stamp = self.get_clock().now().to_msg()
+        tf.header.frame_id = 'wrist_depth_optical_frame'
+        tf.child_frame_id = self.frame
+        # Measured base Z shift -80.06 mm, expressed in the depth optical frame.
+        tf.transform.translation.x = 0.00253542
+        tf.transform.translation.y = -0.00104768
+        tf.transform.translation.z = 0.08001199
+        tf.transform.rotation.w = 1.0
+        self.broadcaster = StaticTransformBroadcaster(self)
+        self.broadcaster.sendTransform(tf)
+        self.cloud = self.create_publisher(PointCloud2, '/rviz/wrist/table_points', qos_profile_sensor_data)
+        self.create_subscription(PointCloud2, '/camera/wrist/depth/color/points', self.publish_cloud,
+                                 qos_profile_sensor_data)
+
+    def publish_cloud(self, msg):
+        if msg.header.frame_id != 'wrist_depth_optical_frame':
+            self.get_logger().warning('Unexpected wrist cloud frame: ' + msg.header.frame_id,
+                                      throttle_duration_sec=5.)
+            return
+        if self.cloud.get_subscription_count():
+            msg.header.frame_id = self.frame
+            self.cloud.publish(msg)
+
+
+if __name__ == '__main__':
+    rclpy.init()
+    node = WristCloudDisplay()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        rclpy.try_shutdown()

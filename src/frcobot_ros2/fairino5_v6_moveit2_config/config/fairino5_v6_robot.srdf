@@ -36,6 +36,7 @@
         <joint name="j6" value="0"/>
     </group_state>
     <!--DISABLE COLLISIONS: By default it is assumed that any link of the robot could potentially come into collision with any other link in the robot. This tag disables collision checking between a specified pair of links. -->
+    <disable_collisions link1="base_link" link2="base_mount_plate" reason="Adjacent"/>
     <disable_collisions link1="base_link" link2="shoulder_link" reason="Adjacent"/>
     <disable_collisions link1="base_link" link2="upperarm_link" reason="Never"/>
     <disable_collisions link1="forearm_link" link2="shoulder_link" reason="Never"/>

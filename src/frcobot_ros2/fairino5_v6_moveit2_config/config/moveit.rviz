@@ -13,6 +13,20 @@ Visualization Manager:
     - Class: rviz_default_plugins/Grid
       Name: Grid
       Value: true
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Wrist cloud (table height)
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /rviz/wrist/table_points
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 1
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: RGB8
+      Decay Time: 0
     - Class: rviz_default_plugins/RobotModel
       Name: Live FR5 and AG95
       Enabled: true

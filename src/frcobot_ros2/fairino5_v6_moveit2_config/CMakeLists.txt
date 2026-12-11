@@ -10,4 +10,4 @@ install(DIRECTORY launch DESTINATION share/${PROJECT_NAME}
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
 install(FILES .setup_assistant DESTINATION share/${PROJECT_NAME})
 
-install(PROGRAMS scripts/ag95_feedback DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS scripts/ag95_feedback scripts/wrist_cloud_display DESTINATION lib/${PROJECT_NAME})

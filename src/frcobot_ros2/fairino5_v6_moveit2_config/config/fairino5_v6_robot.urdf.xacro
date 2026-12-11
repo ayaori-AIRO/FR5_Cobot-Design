@@ -5,6 +5,22 @@
     <!-- Import fairino5_v6_robot urdf file -->
     <xacro:include filename="$(find fairino_description)/urdf/fairino5_v6.urdf" />
 
+    <!-- base_link is on the upper face of the square mounting plate. -->
+    <xacro:property name="mount_plate_thickness" value="0.015"/>
+    <link name="base_mount_plate">
+        <visual>
+            <geometry><box size="0.200 0.200 ${mount_plate_thickness}"/></geometry>
+            <material name="mount_plate_aluminum"><color rgba="0.78 0.80 0.82 1"/></material>
+        </visual>
+        <collision>
+            <geometry><box size="0.200 0.200 ${mount_plate_thickness}"/></geometry>
+        </collision>
+    </link>
+    <joint name="base_mount_plate_joint" type="fixed">
+        <parent link="base_link"/><child link="base_mount_plate"/>
+        <origin xyz="0 0 ${-mount_plate_thickness/2}"/>
+    </joint>
+
     <!-- Base center in tabletop STL coordinates: 310 mm left and 210 mm inward
          from the front-right top corner (900, -600, 785) mm. Base +Y points toward table -X. -->
     <link name="worktable_link">
@@ -18,7 +34,7 @@
     <joint name="worktable_joint" type="fixed">
         <parent link="base_link"/>
         <child link="worktable_link"/>
-        <origin xyz="0.390 0.590 -0.785" rpy="0 0 -1.5707963267948966"/>
+        <origin xyz="0.390 0.590 ${-0.785 - mount_plate_thickness}" rpy="0 0 -1.5707963267948966"/>
     </joint>
 
     <!-- The controller flange is 100 mm along wrist3 Z (verified against 24 joint/flange poses). -->
@@ -50,7 +66,7 @@
     </xacro:sensor_d435i>
 
     <xacro:include filename="$(find fairino_description)/urdf/loading_box_camera_stand.xacro"/>
-    <xacro:loading_box_camera_stand parent="base_link" mount_x="${loading_mount_x}" mount_y="${loading_mount_y}" mount_z="${loading_mount_z}"/>
+    <xacro:loading_box_camera_stand parent="base_link" mount_x="${loading_mount_x}" mount_y="${loading_mount_y}" mount_z="${loading_mount_z}" tabletop_z="${-mount_plate_thickness}"/>
 
     <!-- Import control_xacro -->
     <xacro:include filename="fairino5_v6_robot.ros2_control.xacro" />
