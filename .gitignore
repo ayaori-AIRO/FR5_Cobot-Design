@@ -1,0 +1,6 @@
+/build/
+/install/
+/log/
+/.previous-colcon-*/
+__pycache__/
+*.py[cod]
