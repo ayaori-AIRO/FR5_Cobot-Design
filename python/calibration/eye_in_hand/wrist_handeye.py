@@ -155,18 +155,91 @@ def solve(samples):
     return transform(r, t)
 
 
-def main(*, fixed_camera=False, result_dir=None):
-    camera = "loading_box" if fixed_camera else "wrist"
+def detect_board(msg, info, board, detector, board_ids):
+    if msg.encoding != 'rgb8' or info.distortion_model != 'plumb_bob':
+        raise RuntimeError(f"Unsupported camera model: {msg.encoding}, {info.distortion_model}")
+    raw = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
+    frame = cv2.cvtColor(raw[:, :msg.width*3].reshape(msg.height, msg.width, 3), cv2.COLOR_RGB2BGR)
+    corners, ids, _, _ = detector.detectBoard(frame)
+    count = 0 if ids is None else len(ids)
+    full_board = count == len(board_ids) and np.array_equal(np.sort(ids.ravel()), board_ids)
+    rms = None
+    pose = None
+    enough_corners = count >= 6
+    if enough_corners and not board.checkCharucoCornersCollinear(ids):
+        obj, img = board.matchImagePoints(corners, ids)
+        k, d = np.reshape(info.k, (3, 3)), np.asarray(info.d)
+        ok, rv, tv = cv2.solvePnP(obj, img, k, d)
+        if not ok:
+            return frame, count, full_board, None, None
+        projected = cv2.projectPoints(obj, rv, tv, k, d)[0]
+        rms = np.sqrt(np.mean(np.sum((projected-img)**2, axis=-1)))
+        if ok and tv[2, 0] > 0 and rms < 1.5:
+            pose = transform(cv2.Rodrigues(rv)[0], tv)
+        cv2.aruco.drawDetectedCornersCharuco(frame, corners, ids)
+    return frame, count, full_board, pose, rms
+
+
+def latest_image_pair(wrist_images, worktable_images, now_ns):
+    """Newest usable wrist exposure with its nearest fresh worktable exposure."""
+    def recent(images):
+        result = []
+        for image in images.copy():
+            stamp = image.header.stamp
+            ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+            if 0 <= now_ns - ns <= 600_000_000:
+                result.append((ns, image))
+        return result
+
+    references = recent(worktable_images)
+    if references:
+        for ns, wrist_image in reversed(recent(wrist_images)):
+            ref_ns, ref_image = min(references, key=lambda item: abs(item[0] - ns))
+            if abs(ref_ns - ns) <= 50_000_000:
+                return wrist_image, ref_image
+    return None
+
+
+def dual_estimate(samples, reference_boards):
+    estimates = np.stack([np.linalg.inv(wrist) @ base_board @ np.linalg.inv(board)
+                          for (wrist, board), base_board in zip(samples, reference_boards)])
+    rotation = Rotation.from_matrix(estimates[:, :3, :3]).mean()
+    return transform(rotation.as_matrix(), estimates[:, :3, 3].mean(axis=0))
+
+
+def main(*, fixed_camera=False, result_dir=None, camera=None):
+    camera = camera or ("loading_box" if fixed_camera else "wrist")
+    optical_frame = f"{camera}_color_optical_frame"
     color_topic = f"/camera/{camera}/color/"
-    run_name = "loading_box_handeye" if fixed_camera else "wrist_handeye"
-    description = "Calibrate a fixed loading-box camera with a flange-mounted ChArUco board." if fixed_camera else __doc__
+    run_name = f"{camera}_handeye"
+    description = f"Calibrate the fixed {camera} camera with a flange-mounted ChArUco board." if fixed_camera else __doc__
     parser = argparse.ArgumentParser(description=description)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--auto', action='store_true',
                        help='Collect 24 valid samples from candidate poses around the current wrist pose after pressing A')
-    modes.add_argument('--replay', metavar='samples.jsonl',
-                        help='Replay previously taught joint poses via MoveIt after pressing A')
+    parser.set_defaults(replay=None)
+    if camera != "worktable":
+        modes.add_argument('--replay', metavar='samples.jsonl',
+                           help='Replay previously taught joint poses via MoveIt after pressing A')
+    parser.set_defaults(worktable_reference=False)
+    if not fixed_camera:
+        parser.add_argument('--worktable-reference', action='store_true',
+                            help='Use paired wrist and fixed worktable images during --auto')
     args = parser.parse_args()
+    dual = args.worktable_reference
+    if dual:
+        if not args.auto:
+            parser.error("--worktable-reference requires --auto")
+        path = Path(__file__).resolve().parent.parent / "worktable/result/result.json"
+        anchor = json.loads(path.read_text())
+        base_camera = np.asarray(anchor['parent_T_child'], dtype=float)
+        if ((anchor['parent'], anchor['child'], anchor['units']) !=
+                ('base_link', 'worktable_color_optical_frame', 'm') or
+                base_camera.shape != (4, 4) or not np.isfinite(base_camera).all()):
+            parser.error("Invalid worktable camera calibration")
+        run_name = 'wrist_worktable_handeye'
+        reference_boards = []
+
     targets = []
     if args.auto or args.replay:
         from handeye_motion import Replay, automatic_targets, load_targets
@@ -188,9 +261,20 @@ def main(*, fixed_camera=False, result_dir=None):
     skipped = []
     pass_start_count = 0
     latest = {}
+    if dual:
+        wrist_images = deque(maxlen=24)
     for name, kind in [('image_raw', Image), ('camera_info', CameraInfo)]:
+        if dual and name == 'image_raw':
+            node.create_subscription(Image, color_topic + name, wrist_images.append, qos_profile_sensor_data)
+            continue
         node.create_subscription(kind, color_topic + name,
                                  lambda msg, k=name: latest.update({k: msg}), qos_profile_sensor_data)
+    if dual:
+        ref_images = deque(maxlen=24)
+        node.create_subscription(Image, '/camera/worktable/color/image_raw',
+                                 ref_images.append, qos_profile_sensor_data)
+        node.create_subscription(CameraInfo, '/camera/worktable/color/camera_info',
+                                 lambda msg: latest.update(worktable_info=msg), qos_profile_sensor_data)
     worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
     worker.start()
     board = cv2.aruco.CharucoBoard((7, 5), .035, .025,
@@ -207,50 +291,78 @@ def main(*, fixed_camera=False, result_dir=None):
         title = "FR5 auto hand-eye / A start / Q stop"
         status = "Center board, then press A: automatic 24-pose capture"
     if fixed_camera:
-        title = "Loading box D435i / " + ("A start / Q stop" if replay else "SPACE capture / C solve / Q quit")
+        title = f"{camera.replace('_', ' ').capitalize()} D435i / " + ("A start / Q stop" if replay else "SPACE capture / C solve / Q quit")
     if fixed_camera and args.auto:
         status = "Check clearance: J5 +/-6 deg, J6 +/-7 deg; A start / Q stop"
+    require_full_board = args.auto and not fixed_camera
+    board_ids = np.arange(len(board.getChessboardCorners()))
     print(folder, flush=True)
     next_notice = time.monotonic() + 3
     try:
         while rclpy.ok():
             msg, info = latest.get('image_raw'), latest.get('camera_info')
+            if dual:
+                pair = latest_image_pair(wrist_images, ref_images, node.get_clock().now().nanoseconds)
+                if pair is not None:
+                    msg, ref_msg = pair
+                else:
+                    msg = wrist_images[-1] if wrist_images else None
+                    ref_msg = ref_images[-1] if ref_images else None
             if msg is None or info is None:
                 if time.monotonic() >= next_notice:
-                    missing = [name for name in ('image_raw', 'camera_info') if name not in latest]
+                    missing = [name for name in ('image_raw', 'camera_info') if (msg if name == 'image_raw' else info) is None]
                     print(f"카메라 입력 대기 중: {color_topic} " + ", ".join(missing), flush=True)
                     if node.count_publishers(color_topic + 'image_raw') == 0:
-                        serial = "263622079687" if fixed_camera else "332322073999"
+                        serial = {"loading_box": "263622079687", "wrist": "332322073999"}.get(camera)
+                        if serial is None:
+                            print("물건 작업대 D435i의 RealSense 시리얼을 WORKTABLE_SERIAL에 지정하세요.", flush=True)
+                            serial = "${WORKTABLE_SERIAL:?}"
                         print(f"ros2 launch realsense2_camera rs_launch.py camera_name:={camera} "
                               f"serial_no:=_{serial} enable_depth:=false "
                               "rgb_camera.color_profile:=640x480x30", flush=True)
                     next_notice = time.monotonic() + 30
                 time.sleep(.05)
                 continue
-            if fixed_camera and (msg.header.frame_id != "loading_box_color_optical_frame"
+            if fixed_camera and (msg.header.frame_id != optical_frame
                                  or info.header.frame_id != msg.header.frame_id):
-                raise ValueError("Expected loading_box_color_optical_frame for both the image and camera info")
-            if msg.encoding != 'rgb8' or info.distortion_model != 'plumb_bob':
-                raise RuntimeError(f"Unsupported camera model: {msg.encoding}, {info.distortion_model}")
-            raw = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
-            frame = cv2.cvtColor(raw[:, :msg.width*3].reshape(msg.height, msg.width, 3), cv2.COLOR_RGB2BGR)
-            corners, ids, _, _ = detector.detectBoard(frame)
-            count = 0 if ids is None else len(ids)
-            pose = None
-            enough_corners = count >= 6
-            if enough_corners and not board.checkCharucoCornersCollinear(ids):
-                obj, img = board.matchImagePoints(corners, ids)
-                k, d = np.reshape(info.k, (3, 3)), np.asarray(info.d)
-                ok, rv, tv = cv2.solvePnP(obj, img, k, d)
-                projected = cv2.projectPoints(obj, rv, tv, k, d)[0]
-                rms = np.sqrt(np.mean(np.sum((projected-img)**2, axis=-1)))
-                if ok and tv[2, 0] > 0 and rms < 1.5:
-                    pose = transform(cv2.Rodrigues(rv)[0], tv)
-                cv2.aruco.drawDetectedCornersCharuco(frame, corners, ids)
+                raise ValueError(f"Expected {optical_frame} for both the image and camera info")
+            frame, count, full_board, pose, rms = detect_board(msg, info, board, detector, board_ids)
+            if dual:
+                if msg.header.frame_id != optical_frame or info.header.frame_id != optical_frame:
+                    raise ValueError("Unexpected wrist optical frame")
+                ref_info = latest.get('worktable_info')
+                ref_pose = None
+                ref_count = 0
+                ref_stamp = None
+                if ref_info is None or ref_msg is None:
+                    ref_frame = np.zeros_like(frame)
+                    ref_label = "Worktable: waiting for camera"
+                else:
+                    ref_stamp = Time.from_msg(ref_msg.header.stamp).nanoseconds
+                    if ref_msg.header.frame_id != anchor['child'] or ref_info.header.frame_id != anchor['child']:
+                        raise ValueError("Unexpected worktable optical frame")
+                    ref_frame, ref_count, ref_full, ref_pose, ref_rms = detect_board(
+                        ref_msg, ref_info, board, detector, board_ids)
+                    ref_label = f"Worktable: corners {ref_count}/24"
+                    if pair is None:
+                        ref_label += "  Waiting for synced pair"
+                        ref_pose = None
+                    if not ref_full:
+                        ref_pose = None
+                cv2.putText(ref_frame, ref_label, (8, 24), 0, .55, (0, 220, 255), 2)
+            capture_ready = pose is not None and (not require_full_board or full_board)
+            if dual:
+                capture_ready = capture_ready and ref_pose is not None
             progress = f"{len(samples)}/24" if args.auto else str(len(samples))
-            cv2.putText(frame, f"Corners {count}/24   Samples {progress}   {'READY' if pose is not None else 'Find board'}",
+            prefix = "Wrist: " if dual else ""
+            cv2.putText(frame, f"{prefix}Corners {count}/24   Samples {progress}   {'READY' if capture_ready else 'Find board'}",
                         (8, 24), 0, .55, (0, 220, 255), 2)
             cv2.putText(frame, status, (8, frame.shape[0]-12), 0, .5, (0, 220, 255), 1)
+            if dual:
+                if ref_frame.shape[0] != frame.shape[0]:
+                    scale = frame.shape[0] / ref_frame.shape[0]
+                    ref_frame = cv2.resize(ref_frame, (round(ref_frame.shape[1] * scale), frame.shape[0]))
+                frame = cv2.hconcat([frame, ref_frame])
             cv2.imshow(title, frame)
             key = cv2.waitKey(10) & 255
             if key == ord('q') or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
@@ -258,7 +370,7 @@ def main(*, fixed_camera=False, result_dir=None):
             skip_pose = False
             if replay:
                 if key == ord('a') and moving is None and arrival_ns is None and not samples:
-                    if pose is None or abs((node.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds) > 1e9:
+                    if (dual and not capture_ready) or pose is None or abs((node.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds) > 1e9:
                         status = "Fresh visible board required to start"
                         continue
                     if args.auto:
@@ -295,14 +407,28 @@ def main(*, fixed_camera=False, result_dir=None):
                     if args.auto and now_ns - arrival_ns > 2_000_000_000 and abs(now_ns - image_ns) > 1_000_000_000:
                         print("Camera stream stale; stopping automatic motion", flush=True)
                         break
-                    if image_ns > arrival_ns + 400_000_000 and pose is not None:
+                    settled_frame = image_ns > arrival_ns + 400_000_000
+                    if dual and (pair is None or ref_info is None or not settled_frame
+                                 or ref_stamp <= arrival_ns + 400_000_000):
+                        if now_ns - arrival_ns > 2_000_000_000:
+                            print("No fresh synchronized camera pair after settling; stopping", flush=True)
+                            break
+                        status = "Waiting for settled synchronized images"
+                        continue
+                    if settled_frame and require_full_board and not full_board:
+                        status = f"Skipping pose {target_index+1}: ChArUco corners {count}/{len(board_ids)}"
+                        skip_pose = True
+                    elif settled_frame and dual and (ref_pose is None or ref_stamp <= arrival_ns + 400_000_000):
+                        status = f"Skipping pose {target_index+1}: missing settled worktable detection ({ref_count}/24)"
+                        skip_pose = True
+                    elif settled_frame and capture_ready:
                         key = 32
                     elif args.auto and image_ns - arrival_ns >= 1_500_000_000:
                         status = f"Skipping pose {target_index+1}: no valid board pose"
                         skip_pose = True
                     else:
                         status = "Waiting for fresh ChArUco detection"
-            if key == 32 and pose is not None:
+            if key == 32 and capture_ready:
                 stamp = Time.from_msg(msg.header.stamp)
                 if abs((node.get_clock().now()-stamp).nanoseconds) > 1e9:
                     status = "Image stale"
@@ -331,6 +457,10 @@ def main(*, fixed_camera=False, result_dir=None):
                 if not duplicate:
                     record = dict(joints_rad=joints.tolist(), parent='fairino_flange', pose_source=feedback.source, stamp_ns=stamp.nanoseconds, base_T_wrist=wrist.tolist(),
                                   color_T_board=pose.tolist(), rms_px=float(rms), corners=count)
+                    if dual:
+                        reference_boards.append(base_camera @ ref_pose)
+                        record.update(worktable_stamp_ns=ref_stamp, worktable_T_board=ref_pose.tolist(),
+                                      worktable_rms_px=float(ref_rms), worktable_corners=ref_count)
                     with (folder/'samples.jsonl').open('a') as out:
                         print(json.dumps(record), file=out)
                     samples.append((wrist, pose))
@@ -340,7 +470,8 @@ def main(*, fixed_camera=False, result_dir=None):
                 arrival_ns = None
                 if skip_pose:
                     print(status, flush=True)
-                    skipped.append(target_index)
+                    if not require_full_board or (full_board and (not dual or capture_ready)):
+                        skipped.append(target_index)
                 goal_count = 24 if args.auto else len(targets)
                 if len(samples) == goal_count:
                     key = ord('c')
@@ -359,17 +490,25 @@ def main(*, fixed_camera=False, result_dir=None):
                     status = "Collect 12 or more poses"
                     continue
                 try:
-                    # For a fixed camera, inv(base_T_flange) @ base_T_camera @ camera_T_board
-                    # is the constant flange_T_board. Reuse the moving-camera solve on inverse poses.
-                    observations = [(np.linalg.inv(w), b) for w, b in samples] if fixed_camera else samples
-                    trial = solve(observations[:-1])
-                    reference = np.stack([w @ trial @ b for w,b in observations[:-1]])
-                    w,b = observations[-1]
-                    held = w @ trial @ b
-                    mm = 1000*np.linalg.norm(held[:3,3]-reference[:,:3,3].mean(axis=0))
-                    mean = Rotation.from_matrix(reference[:,:3,:3]).mean()
-                    deg = (mean.inv()*Rotation.from_matrix(held[:3,:3])).magnitude()*180/np.pi
-                    result = solve(observations)
+                    if dual:
+                        trial = dual_estimate(samples[:-1], reference_boards[:-1])
+                        wrist, board_pose = samples[-1]
+                        delta = np.linalg.inv(reference_boards[-1]) @ wrist @ trial @ board_pose
+                        mm = 1000 * np.linalg.norm(delta[:3, 3])
+                        deg = np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude())
+                        result = dual_estimate(samples, reference_boards)
+                    else:
+                        # For a fixed camera, inv(base_T_flange) @ base_T_camera @ camera_T_board
+                        # is the constant flange_T_board. Reuse the moving-camera solve on inverse poses.
+                        observations = [(np.linalg.inv(w), b) for w, b in samples] if fixed_camera else samples
+                        trial = solve(observations[:-1])
+                        reference = np.stack([w @ trial @ b for w,b in observations[:-1]])
+                        w,b = observations[-1]
+                        held = w @ trial @ b
+                        mm = 1000*np.linalg.norm(held[:3,3]-reference[:,:3,3].mean(axis=0))
+                        mean = Rotation.from_matrix(reference[:,:3,:3]).mean()
+                        deg = (mean.inv()*Rotation.from_matrix(held[:3,:3])).magnitude()*180/np.pi
+                        result = solve(observations)
                 except (ValueError, cv2.error) as error:
                     status = str(error)
                     if replay:
@@ -379,6 +518,8 @@ def main(*, fixed_camera=False, result_dir=None):
                 data = dict(parent='base_link' if fixed_camera else 'fairino_flange', child=msg.header.frame_id, units='m',
                             parent_T_child=result.tolist(), samples=len(samples),
                             last_pose_holdout_mm=float(mm), last_pose_holdout_deg=float(deg))
+                if dual:
+                    data.update(method="dual_camera_worktable_reference", reference_calibration=anchor)
                 payload = json.dumps(data, indent=2)
                 (folder / 'result.json').write_text(payload)
                 latest_file = folder / 'latest.tmp'

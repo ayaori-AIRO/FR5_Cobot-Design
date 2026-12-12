@@ -15,16 +15,16 @@
             <material name="stand_fastener"/>
         </visual>
     </xacro:macro>
-    <xacro:macro name="loading_box_camera_stand" params="parent mount_x mount_y mount_z tabletop_z:=0">
-        <material name="stand_extrusion"><color rgba="0.72 0.74 0.76 1"/></material>
-        <material name="stand_slot"><color rgba="0.23 0.25 0.27 1"/></material>
-        <material name="stand_bracket"><color rgba="0.50 0.52 0.54 1"/></material>
-        <material name="stand_fastener"><color rgba="0.84 0.85 0.87 1"/></material>
-        <material name="stand_holder"><color rgba="0.085 0.09 0.10 1"/></material>
+    <material name="stand_extrusion"><color rgba="0.72 0.74 0.76 1"/></material>
+    <material name="stand_slot"><color rgba="0.23 0.25 0.27 1"/></material>
+    <material name="stand_bracket"><color rgba="0.50 0.52 0.54 1"/></material>
+    <material name="stand_fastener"><color rgba="0.84 0.85 0.87 1"/></material>
+    <material name="stand_holder"><color rgba="0.085 0.09 0.10 1"/></material>
+    <xacro:macro name="camera_stand" params="name parent mount_x mount_y mount_z tabletop_z:=0 yaw:=0">
         <xacro:property name="setback" value="0.045"/>
         <xacro:property name="stand_height" value="${mount_z - tabletop_z}"/>
         <xacro:property name="post_height" value="${stand_height - 0.012}"/>
-        <link name="loading_box_stand">
+        <link name="${name}_stand">
             <!-- Upright extrusion with longitudinal slot recesses on all four faces. -->
             <xacro:stand_box xyz="0 0 ${post_height/2}" size="0.024 0.024 ${post_height}" material="stand_slot"/>
             <xacro:macro name="stand_rail" params="x y">
@@ -50,15 +50,15 @@
             <xacro:stand_box xyz="0 -0.025 ${stand_height-0.003}" size="0.028 0.045 0.012" material="stand_holder"/>
             <xacro:stand_bolt xyz="0.021 0 ${stand_height-0.030}" rpy="0 ${pi/2} 0"/>
         </link>
-        <joint name="loading_box_stand_joint" type="fixed">
-            <parent link="${parent}"/><child link="loading_box_stand"/>
-            <origin xyz="${mount_x} ${mount_y + setback} ${tabletop_z}"/>
+        <joint name="${name}_stand_joint" type="fixed">
+            <parent link="${parent}"/><child link="${name}_stand"/>
+            <origin xyz="${mount_x - setback*sin(yaw)} ${mount_y + setback*cos(yaw)} ${tabletop_z}" rpy="0 0 ${yaw}"/>
         </joint>
-        <link name="loading_box_mount_plate">
+        <link name="${name}_mount_plate">
             <xacro:stand_box xyz="0 0 -0.0025" size="0.023 0.042 0.005" material="stand_holder"/>
         </link>
-        <joint name="loading_box_mount_plate_joint" type="fixed">
-            <parent link="loading_box_bottom_screw_frame"/><child link="loading_box_mount_plate"/>
+        <joint name="${name}_mount_plate_joint" type="fixed">
+            <parent link="${name}_bottom_screw_frame"/><child link="${name}_mount_plate"/>
         </joint>
     </xacro:macro>
 </robot>

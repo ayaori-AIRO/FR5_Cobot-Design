@@ -23,7 +23,7 @@
 
     <!-- Base center in tabletop STL coordinates: 310 mm left and 210 mm inward
          from the front-right top corner (900, -600, 785) mm. Base +Y points toward table -X. -->
-    <link name="worktable_link">
+    <link name="robot_table_link">
         <visual>
             <geometry>
                 <mesh filename="package://fairino_description/meshes/worktable/table_only_rviz.stl" scale="0.001 0.001 0.001"/>
@@ -31,9 +31,9 @@
             <material name="worktable_aluminum"><color rgba="0.65 0.67 0.69 1"/></material>
         </visual>
     </link>
-    <joint name="worktable_joint" type="fixed">
+    <joint name="robot_table_joint" type="fixed">
         <parent link="base_link"/>
-        <child link="worktable_link"/>
+        <child link="robot_table_link"/>
         <origin xyz="0.390 0.590 ${-0.785 - mount_plate_thickness}" rpy="0 0 -1.5707963267948966"/>
     </joint>
 
@@ -48,12 +48,12 @@
     <xacro:include filename="$(find fairino_description)/urdf/ag95.xacro"/>
     <xacro:fr5_ag95 parent="fairino_flange"/>
 
-    <!-- D435i 332322073999, wrist_handeye_a48ag3s7.
+    <!-- D435i 332322073999, wrist_worktable_handeye_qeriffw4.
          flange_T_screw = flange_T_color_optical * inverse(wrist_link_T_color_optical)
                           * inverse(screw_T_wrist_link). Internal TF comes from the driver. -->
     <xacro:include filename="$(find realsense2_description)/urdf/_d435i.urdf.xacro"/>
     <xacro:sensor_d435i parent="fairino_flange" name="wrist" use_nominal_extrinsics="false">
-        <origin xyz="0.00049829 -0.06346011 -0.05767672" rpy="-1.45887693 -1.55268707 3.03595200"/>
+        <origin xyz="0.00253897709 -0.07505627962 0.02283531974" rpy="0.46111119697 -1.54694537744 1.10700622074"/>
     </xacro:sensor_d435i>
 
     <!-- Fixed D435i 263622079687. The mount pose accounts for the measured
@@ -66,7 +66,20 @@
     </xacro:sensor_d435i>
 
     <xacro:include filename="$(find fairino_description)/urdf/loading_box_camera_stand.xacro"/>
-    <xacro:loading_box_camera_stand parent="base_link" mount_x="${loading_mount_x}" mount_y="${loading_mount_y}" mount_z="${loading_mount_z}" tabletop_z="${-mount_plate_thickness}"/>
+    <xacro:camera_stand name="loading_box" parent="base_link" mount_x="${loading_mount_x}" mount_y="${loading_mount_y}" mount_z="${loading_mount_z}" tabletop_z="${-mount_plate_thickness}"/>
+
+    <!-- Fixed object-worktable D435i. Convert the calibrated color optical pose
+         to the tripod screw using the device-reported internal transform. -->
+    <xacro:property name="worktable_mount_x" value="1.0458652758"/>
+    <xacro:property name="worktable_mount_y" value="0.0146308609"/>
+    <xacro:property name="worktable_mount_z" value="0.5043355725"/>
+    <xacro:sensor_d435i parent="base_link" name="worktable" use_nominal_extrinsics="false">
+        <origin xyz="${worktable_mount_x} ${worktable_mount_y} ${worktable_mount_z}" rpy="-0.0100699942 0.7832523177 -3.1369863817"/>
+    </xacro:sensor_d435i>
+
+    <xacro:camera_stand name="worktable" parent="base_link"
+        mount_x="${worktable_mount_x}" mount_y="${worktable_mount_y}" mount_z="${worktable_mount_z}"
+        tabletop_z="${-mount_plate_thickness}" yaw="${-pi/2}"/>
 
     <!-- Import control_xacro -->
     <xacro:include filename="fairino5_v6_robot.ros2_control.xacro" />

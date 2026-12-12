@@ -14,11 +14,39 @@ Visualization Manager:
       Name: Grid
       Value: true
     - Class: rviz_default_plugins/PointCloud2
-      Name: Wrist cloud (table height)
+      Name: Wrist cloud (raw)
       Enabled: true
       Value: true
       Topic:
-        Value: /rviz/wrist/table_points
+        Value: /camera/wrist/depth/color/points
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 1
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: RGB8
+      Decay Time: 0
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Loading box cloud
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /camera/loading_box/depth/color/points
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 1
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: RGB8
+      Decay Time: 0
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Worktable cloud
+      Enabled: true
+      Value: true
+      Topic:
+        Value: /camera/worktable/depth/color/points
         Reliability Policy: Best Effort
         Durability Policy: Volatile
         History Policy: Keep Last
@@ -77,7 +105,7 @@ Visualization Manager:
         Z: 0.93
       Name: Current View
       Pitch: 0.5
-      Target Frame: worktable_link
+      Target Frame: robot_table_link
       Yaw: -1.5708
 Window Geometry:
   Height: 975

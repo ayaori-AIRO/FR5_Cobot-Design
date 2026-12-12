@@ -467,7 +467,7 @@ def top_face_raw_spread(xy, residual):
     return np.percentile(np.abs(residual[~remove]), 95)
 
 
-def vertical_depth(msg, rotation):
+def vertical_depth(msg, rotation, footprint_plane=None):
     """Vertical distance from depth optical origin to the central bare tabletop."""
     if msg.header.frame_id != 'wrist_depth_optical_frame':
         raise ValueError('손목 깊이 광학 프레임을 확인하세요.')
@@ -513,6 +513,13 @@ def vertical_depth(msg, rotation):
     tilt = np.rad2deg(np.arctan(np.linalg.norm(plane[:2])))
     detail = (f'기울기 {tilt:.1f}도, 격자 잔차 {spread*1000:.1f} mm, '
               f'전체 원시 잔차 {raw_spread*1000:.1f} mm, 윗면 원시 잔차 {raw_top_spread*1000:.1f} mm, 돌출 점 {protrusions}개')
+    if tilt > 2 and footprint_plane is not None:
+        # Compare both independent fits over the full central 110 mm patch.
+        # The footprint fit has already passed the 2-degree and hull checks.
+        slopes, origin_z = footprint_plane
+        max_disagreement = abs(plane[2] - origin_z) + .055 * np.abs(plane[:2] - slopes).sum()
+        if max_disagreement <= .003:
+            tilt = np.rad2deg(np.arctan(np.linalg.norm(slopes)))
     if tilt > 2 or plane[2] >= 0 or protrusions >= 5:
         raise ValueError('상판 측정 거부: ' + detail)
     if spread > .004 or raw_top_spread > .006:
@@ -523,13 +530,23 @@ def vertical_depth(msg, rotation):
 def depth_approach(node, motion, buffer, latest, teach, execute):
     ref = {} if teach else json.loads(DEPTH_REFERENCE.read_text())
     contact = json.loads(teach.read_text()) if teach else ref['contact']
-    rotation = np.array(json.loads(CALIBRATION.read_text())['parent_T_child'])[:3, :3]
-    # Over 10 mm of lateral shift a 2-degree plane changes height by at most 0.35 mm.
-    xy_limit_mm = 5. if teach else 10.
+    flange_camera = np.array(json.loads(CALIBRATION.read_text())['parent_T_child'])
+    recorded = np.array(contact['base_T_flange'])
+    tip = np.array(contact['modeled_lowest_fingertip_m'])
+    verts = finger_vertices()
 
-    def measure():
-        _, opening, flange, joints = stationary_contact_sample(node, motion, latest)
-        physical = contact_distance(contact, flange, opening, xy_limit_mm=xy_limit_mm) * .001
+    def measure(check_footprint=False):
+        stamp, opening, flange, joints = stationary_contact_sample(node, motion, latest)
+        if teach:
+            physical = contact_distance(contact, flange, opening) * .001
+        else:
+            angle = Rotation.from_matrix(recorded[:3,:3].T @ flange[:3,:3]).magnitude()
+            if angle > np.deg2rad(2) or abs(opening-contact['jaw_rad']) > .005:
+                raise ValueError('기록 자세 대비 손목 방향 또는 그리퍼 개도 차이가 큽니다.')
+            local = finger_cloud(buffer, stamp, verts)
+            fingers = apply(flange, local)
+            physical = fingers[:, 2].min() - tip[2]
+        correction = 0.
         start = node.get_clock().now().nanoseconds
         deadline = time.monotonic() + 8
         depths = []
@@ -547,51 +564,79 @@ def depth_approach(node, motion, buffer, latest, teach, execute):
                 continue
             color_depth = matrix(buffer, 'wrist_color_optical_frame', msg.header.frame_id, stamp)
             try:
-                depths.append(vertical_depth(msg, flange[:3,:3] @ rotation @ color_depth[:3,:3]))
+                mount = flange_camera @ color_depth
+                camera = flange @ mount
+                footprint_plane = None
+                if not teach:
+                    # Transfer the taught camera-to-fingertip vertical offset to
+                    # the current attitude. Translation along the table cancels.
+                    ref_camera_z = (recorded @ mount)[2, 3] + ref['gap_m']
+                    reference_lever = tip[2] + ref['gap_m'] - ref_camera_z
+                    correction = fingers[:, 2].min() - camera[2, 3] - reference_lever
+                    if check_footprint:
+                        cloud = read_points(msg, field_names=['x', 'y', 'z']).reshape(-1)
+                        xyz = np.column_stack([cloud[n] for n in ('x', 'y', 'z')])
+                        points = apply(camera, xyz[np.isfinite(xyz).all(axis=1) & (xyz[:,2] > 0)])
+                        points[:, 2] += tip[2] - (ref_camera_z - ref['depth_m'])
+                        local_gap, center, coeff = measure_surface(points, fingers)
+                        origin_height = coeff[2] + (camera[:2, 3] - center) @ coeff[:2]
+                        corrected_camera_z = camera[2, 3] + tip[2] - (ref_camera_z - ref['depth_m'])
+                        footprint_plane = coeff[:2], origin_height - corrected_camera_z
+                        if abs(local_gap - physical) > .005:
+                            raise ValueError('손끝 아래 실측 평면과 기록한 작업대 높이가 다릅니다.')
+                distance = vertical_depth(msg, camera[:3,:3], footprint_plane)
+                depths.append(distance + correction)
             except SparseTableError as exc:
                 depths.clear()
                 last_issue = str(exc)
         _, jaw, end, axes = stationary_contact_sample(node, motion, latest)
-        if (abs(contact_distance(contact, end, jaw, xy_limit_mm=xy_limit_mm)*.001-physical) > .001
+        if (np.linalg.norm(flange[:3,3] - end[:3,3]) > .001 or abs(jaw-opening) > .005
                 or np.max(np.abs(joints-axes)) > .005 or np.ptp(depths) > .003):
             raise ValueError('측정 중 자세 또는 깊이가 변했습니다.')
         return float(np.median(depths)), physical, opening, flange, joints
 
-    for step in range(30):
-        depth, physical, opening, flange, joints = measure()
-        if teach:
-            if abs(physical - CLEARANCE) > .002:
-                raise ValueError('깊이 기준은 접촉 기준 간격 30±2 mm에서 기록하세요.')
-            data = dict(contact=contact, depth_m=depth, gap_m=physical)
-            with NamedTemporaryFile(mode='w', dir=DEPTH_REFERENCE.parent, delete=False) as out:
-                json.dump(data, out, indent=2, allow_nan=False)
-            Path(out.name).replace(DEPTH_REFERENCE)
-            print(f'손목 깊이 기준 저장: 깊이 {depth*1000:.1f} mm, 손끝 {physical*1000:.1f} mm')
-            return
-        gap = depth - ref['depth_m'] + ref['gap_m']
-        if not np.isfinite(gap) or abs(gap-physical) > .005:
-            raise ValueError(f'깊이 간격 {gap*1000:.1f} mm와 접촉 기준 {physical*1000:.1f} mm가 불일치합니다.')
-        print(f'손목 깊이 {depth*1000:.1f} mm, 추정 손끝 간격 {gap*1000:.1f} mm', flush=True)
-        remaining = gap-CLEARANCE
-        if abs(remaining) <= .002 and abs(physical-CLEARANCE) <= .003:
-            print('손목 깊이 기준 30 mm 목표 범위 도달.')
-            return
-        if min(remaining, physical-CLEARANCE) <= 0:
-            raise ValueError('하강 여유가 없습니다. 현재 간격을 확인하세요.')
-        tip = np.array(contact['modeled_lowest_fingertip_m'])
-        register_table_patch(node, motion, 'ag95_contact_table_patch', tip[:2], max(TABLETOP_Z, tip[2]))
-        drop = min(remaining, physical-CLEARANCE, .030 if execute else remaining)
-        plan = preview_descent(node, motion, flange, joints, opening, drop)
-        if not execute:
-            print('깊이 기준 RViz 미리보기 완료.')
-            return
-        def verify_start():
-            new_depth, new_gap, _, _, axes = measure()
-            if (abs(new_depth-depth) > .002 or abs(new_gap-physical) > .001
-                    or np.max(np.abs(joints-axes)) > .005):
-                raise ValueError('계획 이후 시작 자세가 변경되었습니다.')
-        execute_descent(motion, plan, verify_start)
-    raise ValueError('깊이 기준 접근 횟수를 초과했습니다.')
+    depth, physical, opening, flange, joints = measure(check_footprint=not teach)
+    if teach:
+        if abs(physical - CLEARANCE) > .002:
+            raise ValueError('깊이 기준은 접촉 기준 간격 30±2 mm에서 기록하세요.')
+        data = dict(contact=contact, depth_m=depth, gap_m=physical)
+        with NamedTemporaryFile(mode='w', dir=DEPTH_REFERENCE.parent, delete=False) as out:
+            json.dump(data, out, indent=2, allow_nan=False)
+        Path(out.name).replace(DEPTH_REFERENCE)
+        print(f'손목 깊이 기준 저장: 깊이 {depth*1000:.1f} mm, 손끝 {physical*1000:.1f} mm')
+        return
+    gap = depth - ref['depth_m'] + ref['gap_m']
+    if not np.isfinite(gap) or abs(gap-physical) > .005:
+        raise ValueError(f'깊이 간격 {gap*1000:.1f} mm와 접촉 기준 {physical*1000:.1f} mm가 불일치합니다.')
+    print(f'손목 깊이 {depth*1000:.1f} mm, 추정 손끝 간격 {gap*1000:.1f} mm', flush=True)
+    remaining = gap-CLEARANCE
+    if abs(remaining) <= .002 and abs(physical-CLEARANCE) <= .003:
+        print('손목 깊이 기준 30 mm 목표 범위 도달.')
+        return
+    if min(remaining, physical-CLEARANCE) <= 0:
+        raise ValueError('하강 여유가 없습니다. 현재 간격을 확인하세요.')
+    local = finger_cloud(buffer, Time(), verts)
+    xy = apply(flange, local)[:, :2]
+    center = (xy.max(axis=0) + xy.min(axis=0)) / 2
+    register_table_patch(node, motion, 'ag95_contact_table_patch', center, max(TABLETOP_Z, tip[2]))
+    drop = min(remaining, physical-CLEARANCE)
+    print(f'단일 수직 경로: 하강량 {drop*1000:.1f} mm', flush=True)
+    plan = preview_descent(node, motion, flange, joints, opening, drop)
+    if not execute:
+        print('깊이 기준 RViz 미리보기 완료.')
+        return
+    def verify_start():
+        new_depth, new_gap, _, _, axes = measure(check_footprint=True)
+        if (abs(new_depth-depth) > .002 or abs(new_gap-physical) > .001
+                or np.max(np.abs(joints-axes)) > .005):
+            raise ValueError('계획 이후 시작 자세가 변경되었습니다.')
+    execute_descent(motion, plan, verify_start)
+    final_depth, final_physical, _, _, _ = measure()
+    final_gap = final_depth - ref['depth_m'] + ref['gap_m']
+    print(f'도착 후 손끝 간격: 깊이 {final_gap*1000:.1f} mm, 접촉 기준 {final_physical*1000:.1f} mm')
+    if not (abs(final_gap - CLEARANCE) <= .002 and abs(final_physical - CLEARANCE) <= .003):
+        raise ValueError('단일 하강 종료 후 목표 범위를 확인하지 못했습니다.')
+    print('손목 깊이 기준 30 mm 목표 범위 도달.')
 
 
 def main():
@@ -599,7 +644,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--teach-depth', type=Path, metavar='접촉기록.json', help='30 mm에서 손목 깊이 기준 저장')
     mode.add_argument('--depth-preview', action='store_true', help='깊이 기준 간격 확인과 경로 미리보기')
-    mode.add_argument('--depth-execute', action='store_true', help='깊이 재측정으로 실제 30 mm 접근')
+    mode.add_argument('--depth-execute', action='store_true', help='손목 깊이로 목표까지 한 번에 수직 하강한 뒤 간격 확인')
     mode.add_argument('--record-contact', action='store_true', help='손끝이 상판에 닿은 정지 자세 기록')
     mode.add_argument('--check-contact', type=Path, metavar='접촉기록.json',
                       help='현재 자세에서 접촉 기록 대비 손끝 간격만 확인')
