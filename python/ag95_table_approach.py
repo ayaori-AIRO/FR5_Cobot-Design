@@ -197,6 +197,12 @@ def service(node, motion, kind, name, req):
 
 
 def preview_descent(node, motion, flange, joints, opening, drop):
+    target = flange.copy()
+    target[2, 3] -= drop
+    return preview_flange_path(node, motion, flange, joints, opening, [target])
+
+
+def preview_flange_path(node, motion, flange, joints, opening, targets):
     # Use the planner's loaded robot model at the measured joint state.
     fk = GetPositionFK.Request(fk_link_names=[FLANGE, TIP_LINK])
     fk.header.frame_id = BASE
@@ -216,9 +222,21 @@ def preview_descent(node, motion, flange, joints, opening, drop):
     if (np.linalg.norm(flange[:3, 3] - [xyz.x, xyz.y, xyz.z]) > .003
             or delta_rot.magnitude() > .015):
         raise ValueError('MoveIt 모델의 플랜지 자세가 실측 FR5 자세와 일치하지 않습니다.')
-    goal = poses[TIP_LINK].pose
-    goal.position.z -= drop
-    req = GetCartesianPath.Request(group_name='fairino5_v6_group', link_name=TIP_LINK, waypoints=[goal],
+    tip_pose = poses[TIP_LINK].pose
+    v, q = tip_pose.position, tip_pose.orientation
+    base_tip = np.eye(4)
+    base_tip[:3, 3] = [v.x, v.y, v.z]
+    base_tip[:3, :3] = Rotation.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
+    flange_tip = np.linalg.inv(flange) @ base_tip
+    waypoints = []
+    for target in targets:
+        tip = target @ flange_tip
+        goal = Pose()
+        goal.position.x, goal.position.y, goal.position.z = tip[:3, 3].tolist()
+        q = Rotation.from_matrix(tip[:3, :3]).as_quat().tolist()
+        goal.orientation.x, goal.orientation.y, goal.orientation.z, goal.orientation.w = q
+        waypoints.append(goal)
+    req = GetCartesianPath.Request(group_name='fairino5_v6_group', link_name=TIP_LINK, waypoints=waypoints,
                                    max_step=.003, avoid_collisions=True, jump_threshold=3.,
                                    max_velocity_scaling_factor=.03, max_acceleration_scaling_factor=.03)
     req.header.frame_id = BASE
@@ -241,8 +259,8 @@ def preview_descent(node, motion, flange, joints, opening, drop):
         raise ValueError('경로 끝의 플랜지 위치를 검증할 수 없습니다.')
     end = ends[FLANGE].pose
     pos, rot = end.position, end.orientation
-    endpoint_error = np.linalg.norm(np.array([pos.x, pos.y, pos.z]) - (flange[:3, 3] - [0, 0, drop]))
-    turn = model_rot.inv() * Rotation.from_quat([rot.x, rot.y, rot.z, rot.w])
+    endpoint_error = np.linalg.norm(np.array([pos.x, pos.y, pos.z]) - targets[-1][:3, 3])
+    turn = Rotation.from_matrix(targets[-1][:3, :3]).inv() * Rotation.from_quat([rot.x, rot.y, rot.z, rot.w])
     if not np.isfinite(endpoint_error) or endpoint_error > .003 or turn.magnitude() > .01:
         raise ValueError('계획된 끝 자세가 수직 하강 목표와 다릅니다.')
     # Bound speed even on MoveIt versions that ignore Cartesian scaling factors.
@@ -250,8 +268,9 @@ def preview_descent(node, motion, flange, joints, opening, drop):
     dt = np.diff(times)
     if np.any(dt <= 0) or times[0] < 0:
         raise ValueError('궤적 시간 정보가 올바르지 않습니다.')
+    distance = sum(np.linalg.norm(b[:3, 3]-a[:3, 3]) for a,b in zip([flange, *targets[:-1]], targets))
     scale = max(1., float(np.max(np.abs(np.diff(path, axis=0)) / dt[:, None])) / .10,
-                drop / ((times[-1] - times[0]) * .02))
+                distance / ((times[-1] - times[0]) * .02))
     for p, t in zip(jt.points, times):
         sec, ns = divmod(round(t * scale * 1e9), 1_000_000_000)
         p.time_from_start.sec, p.time_from_start.nanosec = sec, ns
