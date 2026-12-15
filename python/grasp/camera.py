@@ -1,0 +1,82 @@
+"""Read synchronized worktable color and registered depth, in metres."""
+from pathlib import Path
+from collections import deque
+import json
+
+import cv2
+import message_filters
+import numpy as np
+from rclpy.qos import qos_profile_sensor_data
+from sensor_msgs.msg import CameraInfo, Image
+
+ROOT = Path(__file__).resolve().parents[1]
+CALIBRATION = ROOT / "calibration/worktable/result/result.json"
+FRAME = "worktable_color_optical_frame"
+
+
+class Camera:
+    def __init__(self, node, name="worktable"):
+        calibration = json.loads(CALIBRATION.read_text())
+        if (calibration["parent"], calibration["child"], calibration["units"]) != ("base_link", FRAME, "m"):
+            raise ValueError("Worktable 보정 좌표계와 단위를 확인하세요.")
+        self.transform = np.asarray(calibration["parent_T_child"])
+        self.info = self.signature = None
+        self.frame_id = name + "_color_optical_frame"
+        self.queue = deque(maxlen=1)
+        self.preview_rgb = None
+        prefix = f"/camera/{name}/"
+        node.create_subscription(CameraInfo, prefix+"color/camera_info", self.set_info, qos_profile_sensor_data)
+        self.subs = [message_filters.Subscriber(node, Image, prefix+topic, qos_profile=qos_profile_sensor_data)
+                     for topic in ("color/image_raw", "aligned_depth_to_color/image_raw")]
+        self.sync = message_filters.ApproximateTimeSynchronizer(self.subs, 5, .04)
+        self.sync.registerCallback(self.receive)
+
+    def set_info(self, info):
+        self.info = info
+
+    def receive(self, rgb, depth):
+        if self.info is not None:
+            self.queue.append((rgb, depth, self.info))
+            self.preview_rgb = rgb
+
+    @staticmethod
+    def color_image(rgb):
+        if rgb.encoding not in ("rgb8", "bgr8"):
+            raise ValueError("지원하지 않는 컬러 형식입니다.")
+        frame = np.ndarray((rgb.height, rgb.width, 3), np.uint8, rgb.data, strides=(rgb.step, 3, 1))
+        return cv2.cvtColor(frame, cv2.COLOR_RGB2BGR) if rgb.encoding == "rgb8" else frame
+
+    def preview(self):
+        # Display the latest synchronized color without consuming the capture queue.
+        return self.color_image(self.preview_rgb)
+
+    def read(self):
+        if not self.queue:
+            return None
+        rgb, depth, info = self.queue.pop()
+        self.stamp_ns = depth.header.stamp.sec*10**9 + depth.header.stamp.nanosec
+        shape = (rgb.height, rgb.width)
+        if any((m.height, m.width) != shape or m.header.frame_id != self.frame_id for m in (rgb, depth, info)):
+            raise ValueError("컬러와 정렬 깊이의 크기 또는 좌표계가 다릅니다.")
+        if info.distortion_model != "plumb_bob" or rgb.encoding not in ("rgb8", "bgr8") or depth.encoding not in ("16UC1", "32FC1"):
+            raise ValueError("카메라 보정 모델 또는 이미지 형식을 확인하세요.")
+        signature = dict(shape=list(shape), k=list(info.k), d=list(info.d), transform=self.transform.tolist())
+        if self.signature is None:
+            self.signature = signature
+            v, u = np.indices(shape)
+            pixels = np.stack((u, v), axis=-1).astype(np.float32)
+            uv = cv2.undistortPoints(pixels.reshape(-1, 1, 2), info.k.reshape(3, 3), np.array(info.d))
+            rays = np.ones((*shape, 3), np.float32)
+            rays[:, :, :2] = uv.reshape(*shape, 2)
+            self.optical_rays = rays
+            self.rays = rays @ self.transform[:3, :3].T
+            self.origin = self.transform[:3, 3]
+        elif signature != self.signature:
+            raise ValueError("카메라 설정 변경 감지. 재실행 후 영역을 등록하세요.")
+        frame = self.color_image(rgb)
+        dtype = np.dtype((">" if depth.is_bigendian else "<") + ("u2" if depth.encoding == "16UC1" else "f4"))
+        z = np.ndarray(shape, dtype, depth.data, strides=(depth.step, dtype.itemsize)).astype(np.float32)
+        if depth.encoding == "16UC1":
+            z *= .001
+        z[~np.isfinite(z) | (z < .08) | (z > 3)] = 0
+        return frame, z

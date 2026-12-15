@@ -4,3 +4,7 @@
 /.previous-colcon-*/
 __pycache__/
 *.py[cod]
+
+# Local RGB-D captures, reconstructions and full-resolution CAD export
+/python/grasp/result/
+/src/frcobot_ros2/Table_Only.stl

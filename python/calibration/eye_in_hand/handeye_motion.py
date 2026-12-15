@@ -143,6 +143,16 @@ class Replay:
             if (not np.isfinite(path).all() or (path < np.minimum(start, target) - margin).any()
                     or (path > np.maximum(start, target) + margin).any()):
                 raise ValueError("Automatic trajectory leaves local wrist sweep")
+        self.execute_checked(trajectory)
+
+    def execute_checked(self, trajectory):
+        """Execute a previously planned trajectory only from its measured start."""
+        if not self.execute.wait_for_server(timeout_sec=2.):
+            raise ValueError("MoveIt execution server unavailable")
+        jt = trajectory.joint_trajectory
+        indices = [jt.joint_names.index(name) for name in JOINTS]
+        if not np.allclose(np.array(jt.points[0].positions)[indices], self.measured(), atol=.01, rtol=0):
+            raise ValueError("Robot moved since planning")
         goal = ExecuteTrajectory.Goal(trajectory=trajectory)
         if self.stop.is_set():
             raise ValueError("Stopped by operator")
