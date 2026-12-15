@@ -243,7 +243,17 @@ def fk_pose(motion, fk, joints):
     req.robot_state.is_diff = True
     req.robot_state.joint_state.name = JOINTS
     req.robot_state.joint_state.position = joints.tolist()
-    reply = motion.wait(fk.call_async(req), 3.)
+    # Only repeat this read-only FK query, never an execution or gripper command.
+    for attempt in range(1, 4):
+        future = fk.call_async(req)
+        try:
+            reply = motion.wait(future, 3.)
+            break
+        except TimeoutError as exc:
+            future.cancel()
+            if attempt == 3:
+                raise TimeoutError('MoveIt /compute_fk 3회 응답 시간 초과 | move_group 상태를 확인하세요.') from exc
+            print(f'MoveIt /compute_fk 응답 지연 (3초) | 플랜지 위치 재조회 {attempt}/2', flush=True)
     require(reply.error_code.val == 1 and reply.pose_stamped and
             reply.pose_stamped[0].header.frame_id == 'base_link', '플랜지 FK 실패')
     p = reply.pose_stamped[0].pose

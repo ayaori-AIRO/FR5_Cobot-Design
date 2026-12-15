@@ -1,10 +1,45 @@
 """Exercise sequencing without connecting to ROS or hardware."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from pick_one import check_scene, perform
+
+
+class FKQueryTest(unittest.TestCase):
+    def test_timeout_then_success(self):
+        from pick_one import fk_pose
+        from geometry_msgs.msg import PoseStamped
+        motion, fk = Mock(), Mock()
+        first, second = Mock(), Mock()
+        fk.call_async.side_effect = [first, second]
+        pose = PoseStamped()
+        pose.header.frame_id = 'base_link'
+        pose.pose.orientation.w = 1.
+        reply = Mock(pose_stamped=[pose])
+        reply.error_code.val = 1
+        motion.wait.side_effect = [TimeoutError(), reply]
+        np.testing.assert_allclose(fk_pose(motion, fk, np.zeros(6)), np.eye(4))
+        first.cancel.assert_called_once()
+        second.cancel.assert_not_called()
+        self.assertEqual(fk.call_async.call_count, 2)
+
+    def test_timeout_limit(self):
+        from pick_one import fk_pose
+        motion, fk = Mock(), Mock()
+        motion.wait.side_effect = TimeoutError()
+        with self.assertRaisesRegex(TimeoutError, '/compute_fk 3회'):
+            fk_pose(motion, fk, np.zeros(6))
+        self.assertEqual(fk.call_async.call_count, 3)
+
+    def test_invalid_response_is_not_retried(self):
+        from pick_one import fk_pose
+        motion, fk = Mock(), Mock()
+        motion.wait.return_value.error_code.val = -1
+        with self.assertRaisesRegex(ValueError, 'FK 실패'):
+            fk_pose(motion, fk, np.zeros(6))
+        fk.call_async.assert_called_once()
 
 
 class PickTest(unittest.TestCase):

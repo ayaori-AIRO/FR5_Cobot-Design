@@ -180,14 +180,33 @@ class AlternativeTest(unittest.TestCase):
         from grasp_planning import alternatives
         saved = dict(closing_yaw_deg=178, tip_center_mm=[100., 0., 40.], top_center_mm=[100., 0., 70.])
         def fake(points, others, plane, depth, axes, *, fixed_xy=None):
-            return dict(score=1., axis=axes[0], center=fixed_xy)
+            return dict(score=1., axis=axes[0], center=fixed_xy, depth=depth)
         with patch('grasp_planning.candidate', side_effect=fake):
             items = list(alternatives(saved, None, None, None))
+        self.assertEqual([(g['axis'], g['depth']) for _, g in items[:2]], [(178, 25), (178, 20)])
+        self.assertEqual({g['depth'] for name, g in items if name == '다른 접촉면'}, {30, 25, 20})
+        items = [(name, g) for name, g in items if g['depth'] == 30]
         self.assertEqual([g['axis'] for _, g in items[:4]], [3, 173, 178, 178])
         offsets = np.array([g['center'] for _, g in items[:4]]) - [100, 0]
         np.testing.assert_allclose(np.linalg.norm(offsets, axis=1), [0, 0, 2, 2])
         np.testing.assert_allclose(offsets[2], -offsets[3])
         self.assertTrue(all(label == '다른 접촉면' for label, _ in items[4:]))
+
+    def test_saved_25_refits_20_without_deepening(self):
+        from grasp_planning import alternatives
+        saved = dict(closing_yaw_deg=170, top_center_mm=[0, 0, 38.7], tip_center_mm=[0, 0, 13.7])
+        with patch('grasp_planning.candidate', return_value={'width_mm': 59.3}) as fit:
+            label, grasp = next(alternatives(saved, None, None, None))
+            fit.assert_called_once_with(None, None, None, 20, [170])
+            self.assertEqual(grasp['width_mm'], 59.3)
+            self.assertEqual(label, '파지 깊이 변경')
+
+    def test_no_unverified_shallow_grip(self):
+        from grasp_planning import alternatives
+        saved = dict(closing_yaw_deg=170, top_center_mm=[0, 0, 38.7], tip_center_mm=[0, 0, 18.7])
+        with patch('grasp_planning.candidate', return_value=None) as fit:
+            self.assertEqual(list(alternatives(saved, None, None, None)), [])
+            self.assertEqual({call.args[3] for call in fit.call_args_list}, {20})
 
     def test_previous_interference_excluded(self):
         from tilt_execute import remaining_choices

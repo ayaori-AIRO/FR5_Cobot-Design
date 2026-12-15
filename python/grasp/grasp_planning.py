@@ -7,6 +7,7 @@ import numpy as np
 import open3d as o3d
 
 OPEN = 95.
+GRASP_DEPTHS_MM = (30, 25, 20)
 # Approximate finger envelope for preview, not a robot collision model.
 THICK, SPAN = 12., 24.
 
@@ -167,7 +168,22 @@ def alternatives(saved, points, others, plane):
     """Ordered vertical alternatives. Refit both contacts for every proposal."""
     yaw = saved['closing_yaw_deg']
     tip = np.asarray(saved['tip_center_mm'])
-    depth = round(saved['top_center_mm'][2]-tip[2])
+    saved_depth = round(saved['top_center_mm'][2]-tip[2])
+    # Reconstruction already skipped deeper unsupported bands. Never deepen
+    # a saved pick. Refit contacts and width before checking full jaw travel.
+    depths = [d for d in GRASP_DEPTHS_MM if d <= saved_depth]
+    for depth in depths:
+        if depth == saved_depth:
+            continue
+        grasp = candidate(points, others, plane, depth, [yaw])
+        if grasp:
+            yield '파지 깊이 변경', grasp
+
+    for depth in depths:
+        yield from lateral_alternatives(points, others, plane, depth, yaw, tip)
+
+
+def lateral_alternatives(points, others, plane, depth, yaw, tip):
     for angle in (5, -5):
         g = candidate(points, others, plane, depth, [(yaw+angle) % 180], fixed_xy=tip[:2])
         if g:
@@ -183,11 +199,9 @@ def alternatives(saved, points, others, plane):
     options = []
     for sector in range(0, 180, 30):
         axes = [x for x in range(sector, sector+30, 3) if abs((x-yaw+90)%180-90) >= 9]
-        for d in (30, 25, 20):
-            g = candidate(points, others, plane, d, axes)
-            if g:
-                options.append(g)
-                break
+        g = candidate(points, others, plane, depth, axes)
+        if g:
+            options.append(g)
     for g in sorted(options, key=lambda item: item['score'], reverse=True):
         yield '다른 접촉면', g
 
@@ -208,7 +222,7 @@ def plan(folder, clouds, config):
             axes = hex_axes(*top_args, np.r_[center, top])
             if axes is not None:
                 print(f'물체 {i+1} | 육각 윤곽 대향면 닫힘축 후보 {axes}°')
-        for depth in (30, 25, 20):
+        for depth in GRASP_DEPTHS_MM:
             grasp = candidate(points, others, np.asarray(config["plane"]), depth, axes)
             if grasp:
                 break

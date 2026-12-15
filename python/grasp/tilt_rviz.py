@@ -26,7 +26,9 @@ class Planner:
 
     def wait(self, future, timeout):
         rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout)
-        require(future.done(), 'MoveIt 계획 시간 초과')
+        if not future.done():
+            future.cancel()
+            raise TimeoutError(f'MoveIt 응답 시간 초과 ({timeout:g}초)')
         return future.result()
 
 

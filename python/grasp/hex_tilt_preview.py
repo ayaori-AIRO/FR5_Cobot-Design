@@ -181,7 +181,8 @@ def saved_grasp(folder, number, config, shapes, others, *, search=False):
         width, targets = pick_targets(dict(id=number, grasp=grasp), config, objects, shapes, front)
         above, goal = targets[:2]
         check_open_descent(shapes[number-1]*1000, goal)
-        print(f"물체 {number} | {label} | 닫힘축 {grasp['closing_yaw_deg']}°")
+        depth = grasp['top_center_mm'][2] - grasp['tip_center_mm'][2]
+        print(f"물체 {number} | {label} | 닫힘축 {grasp['closing_yaw_deg']}° | 파지 깊이 {depth:.1f} mm")
         angle = .93*(1-width/95)
         return ((None, 0, above, goal, angle, others), width)
 
