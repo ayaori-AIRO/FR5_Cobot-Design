@@ -1,4 +1,4 @@
-"""Offline parallel-jaw candidates for upright objects. Geometry in mm, base_link."""
+"""Offline parallel-jaw candidates for scanned objects. Geometry in mm, base_link."""
 import json
 
 import cv2
@@ -12,6 +12,39 @@ THICK, SPAN = 12., 24.
 
 # Required open-tip clearance before the linkage extends during closure.
 MIN_FLOOR_GAP_MM = 25.
+
+
+# Half-extents along/across closure and lowest Z relative to fully open tips.
+# Rounded out from ag95.xacro visual + collision STL bounds over 0..0.93 rad.
+# Each box extends upwards to cover descent, closure, lift and withdrawal.
+SWEEP_MM = (
+    (60, 12, -17),  # pads, including four-bar extension
+    (82, 11, -8),   # fingers and outer knuckles
+    (64, 27, 17),   # inner knuckles and body
+    (47, 34, 169),  # mounting base
+)
+MIN_NEIGHBOR_MM = 10.  # planning margin, not a measured accuracy guarantee
+OPEN_TIP_M = .18444
+
+
+def sweep_clearance_mm(neighbors, tip, yaw_deg):
+    """Horizontal clearance to observed points during vertical motion, in mm."""
+    if not (np.isfinite(neighbors).all() and np.isfinite(tip).all() and np.isfinite(yaw_deg)):
+        raise ValueError('그리퍼 주변 좌표 또는 닫힘축 오류')
+    delta = neighbors - tip
+    delta = delta[delta[:, 2] >= -17-MIN_NEIGHBOR_MM]
+    c, s = np.cos(np.radians(yaw_deg)), np.sin(np.radians(yaw_deg))
+    xy = np.abs(delta[:, :2] @ np.array([[c, -s], [s, c]]))
+    # Retain the original 95 mm radial exclusion near the wrist and camera.
+    high = xy[delta[:, 2] >= 100-MIN_NEIGHBOR_MM]
+    if np.any(np.linalg.norm(high, axis=1) < 95):
+        return 0.
+    clearance = np.inf
+    for half_x, half_y, bottom in SWEEP_MM:
+        relevant = xy[delta[:, 2] >= bottom-MIN_NEIGHBOR_MM]
+        gaps = np.maximum(relevant - [half_x, half_y], 0)
+        clearance = min(clearance, np.linalg.norm(gaps, axis=1).min(initial=np.inf))
+    return float(clearance)
 
 
 def floor_gap_mm(tip_mm, yaw_deg, plane):
@@ -72,6 +105,44 @@ def hex_axes(image, k, distortion, pose, center_mm):
     return None
 
 
+def lying_hex_axes(points, plane):
+    """Detect a flat-resting regular hex prism using only its upper half.
+
+    None means no hex signature. An empty list vetoes ambiguous end grasps.
+    Under the flat roof the transverse span grows from one to two side
+    lengths, while the distance between the hexagonal ends stays constant.
+    """
+    h = points[:, 2] - points[:, :2] @ plane[:2] - 1000*plane[2]
+    height = np.percentile(h, 97)
+    if height < MIN_FLOOR_GAP_MM + 20:
+        return None
+    drop = (height-h)/height
+    layers = [points[(drop >= a) & (drop < b), :2]
+              for a, b in ((-.06, .08), (.14, .26), (.32, .46))]
+    if min(map(len, layers)) < 45:
+        return None
+    angles = np.radians(np.arange(180))
+    axes = np.array([np.cos(angles), np.sin(angles)])
+    bounds = np.array([np.percentile(layer @ axes, [3, 97], axis=0) for layer in layers])
+    spans = bounds[:, 1] - bounds[:, 0]
+    # Fit a common rectangle orientation across slices, independent of length.
+    costs = spans.sum(axis=0)
+    angle = int(np.argmin(costs + np.roll(costs, 90)))
+    side = height/np.sqrt(3)
+    for transverse in (angle, angle+90):
+        roof, middle, shoulder = spans[:, transverse]/side
+        if not (.70 < roof < 1.32 and 1.55 < shoulder < 2.25 and shoulder-roof > .52):
+            continue
+        axis = (transverse+90) % 180
+        left, right = (bounds[2, :, transverse]-bounds[0, :, transverse])/side
+        if not (roof < middle < shoulder and left < -.18 and right > .18
+                and np.ptp(spans[:, axis]) < .32*side):
+            return []
+        # Never fall back to a ridge if either end lacks measured contacts.
+        return [(axis+i) % 180 for i in range(-2, 3)]
+    return None
+
+
 def candidate(points, others, plane, depth, axes=None):
     top = np.percentile(points[:, 2], 97)
     face = points[np.abs(points[:, 2]-top) < 5]
@@ -87,7 +158,6 @@ def candidate(points, others, plane, depth, axes=None):
     if len(band) < 50:
         return None
     origin = np.r_[center, (tip+top-3)/2]
-    obstacle = others[others[:, 2] >= tip-5] - origin
     upper = points[points[:, 2] >= tip] - origin
     best = None
     for yaw in (range(0, 180, 3) if axes is None else axes):
@@ -105,13 +175,10 @@ def candidate(points, others, plane, depth, axes=None):
             continue
         if np.max(np.abs(upper @ basis[:, 0]-offset)) > OPEN/2-3:
             continue
-        # Check clearance across the open jaws and closing sweep.
-        xy = obstacle @ basis[:, :2] - [offset, 0]
-        gaps = np.maximum(np.abs(xy)-[OPEN/2+THICK, SPAN/2], 0)
-        clearance = np.linalg.norm(gaps, axis=1).min(initial=30.)
-        if clearance < 6:
-            continue
         target = origin + basis[:, 0]*offset
+        clearance = min(30., sweep_clearance_mm(others, [*target[:2], tip], yaw))
+        if clearance < MIN_NEIGHBOR_MM:
+            continue
         floor_gap = floor_gap_mm([*target[:2], tip], yaw, plane)
         if floor_gap < MIN_FLOOR_GAP_MM:
             continue
@@ -135,12 +202,17 @@ def plan(folder, clouds, config):
         others = np.vstack([np.empty((0, 3)), *arrays[:i], *arrays[i+1:]])
         top = np.percentile(points[:, 2], 97)
         face = points[np.abs(points[:, 2]-top) < 5]
-        axes = None
-        if len(face) >= 30:
+        axes = lying_hex_axes(points, np.asarray(config["plane"]))
+        if axes is not None:
+            if axes:
+                print(f'물체 {i+1} | 누운 육각기둥 추정, 양 끝면 닫힘축 {axes[2]}° ±2°')
+            else:
+                print(f'물체 {i+1} | 육각 단면 추정, 끝면 방향 불확실로 보류')
+        elif len(face) >= 30:
             center = cv2.minAreaRect(face[:, :2].astype('f'))[0]
             axes = hex_axes(*top_args, np.r_[center, top])
-        if axes is not None:
-            print(f'물체 {i+1} | 육각 윤곽 대향면 닫힘축 후보 {axes}°')
+            if axes is not None:
+                print(f'물체 {i+1} | 육각 윤곽 대향면 닫힘축 후보 {axes}°')
         for depth in (30, 25, 20):
             grasp = candidate(points, others, np.asarray(config["plane"]), depth, axes)
             if grasp:

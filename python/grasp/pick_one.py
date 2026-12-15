@@ -5,6 +5,7 @@ import time
 from threading import Thread
 
 import numpy as np
+import open3d as o3d
 import rclpy
 from fairino_msgs.srv import RemoteCmdInterface
 from geometry_msgs.msg import Pose
@@ -13,9 +14,11 @@ from moveit_msgs.srv import GetCartesianPath, GetPositionFK
 from scipy.spatial.transform import Rotation
 from scipy.spatial import cKDTree
 
-from scanning import Camera, FlangeFeedback, JOINTS, Replay, workspace
+from camera import Camera, DEPTH_FRAMES, median_depth
+from scanning import FlangeFeedback, JOINTS, Replay, workspace
 from reconstruction import latest, read_view
-from grasp_planning import MIN_FLOOR_GAP_MM, floor_gap_mm
+from grasp_planning import (MIN_FLOOR_GAP_MM, MIN_NEIGHBOR_MM, OPEN_TIP_M,
+                            floor_gap_mm, sweep_clearance_mm)
 from segmentation import segment
 
 JAW = 'ag95_left_outer_knuckle_joint'
@@ -43,7 +46,14 @@ def load_batch(number=None, pick_all=False):
             "스캔 물체 번호 누락 또는 중복. 다시 복원하세요.")
     selected = select_rows(rows, number, pick_all)
     print(folder, flush=True)
-    jobs = [(item["id"], *pick_targets(item, config, objects, clouds, flange)) for item in selected]
+    # Also validate older saved candidates against all reconstructed views.
+    merged = []
+    for number, cloud in enumerate(clouds, 1):
+        path = folder/'objects'/f'object_{number:02}.ply'
+        model = o3d.io.read_point_cloud(str(path))
+        require(model.has_points(), f'물체 {number} 복원 점군 누락. 다시 복원하세요.')
+        merged.append(np.vstack((cloud, np.asarray(model.points))))
+    jobs = [(item["id"], *pick_targets(item, config, objects, merged, flange)) for item in selected]
     return config, clouds, front, flange, jobs
 
 
@@ -75,16 +85,18 @@ def pick_targets(item, config, objects, clouds, flange):
             f'물체 {i+1} 바닥 여유 {gap:.1f} mm, 최소 {MIN_FLOOR_GAP_MM:g} mm 필요. '
             'reconstruction.py --no-view로 파지점을 다시 계산하세요.')
     neighbors = np.vstack([np.empty((0, 3)), *clouds[:i], *clouds[i+1:]])
-    require(not np.any((neighbors[:, 2] > tip[2]-.025) &
-                       (np.linalg.norm(neighbors[:, :2]-tip[:2], axis=1) < .095)),
-            '인접 물체와 손가락 사이 여유 부족')
+    gap = sweep_clearance_mm(neighbors*1000, g['tip_center_mm'], g['closing_yaw_deg'])
+    require(gap >= MIN_NEIGHBOR_MM,
+            f'물체 {i+1} 그리퍼 주변 여유 {gap:.1f} mm, 최소 {MIN_NEIGHBOR_MM:g} mm 필요')
+    if np.isfinite(gap):
+        print(f'물체 {i+1} | 관측 점군 기준 그리퍼 주변 여유 {gap:.1f} mm')
     yaw = np.radians(g['closing_yaw_deg'])
     start = np.arctan2(flange[1, 0], flange[0, 0])
     yaw = start + (yaw-start+np.pi/2) % np.pi - np.pi/2
     target = np.eye(4)
     target[:3, :3] = Rotation.from_euler('xyz', [np.pi, 0, yaw]).as_matrix()
     # Fully open AG95 pad extremity from the local visual STL and linkage.
-    target[:3, 3] = tip + [0, 0, .18444]
+    target[:3, 3] = tip + [0, 0, OPEN_TIP_M]
     above = target.copy()
     above[2, 3] = max(target[2, 3]+.09, max(p[:, 2].max() for p in clouds)+.26)
     require(above[2, 3] <= flange[2, 3] and target[2, 3] > .18, '접근 높이 범위 초과')
@@ -94,15 +106,35 @@ def pick_targets(item, config, objects, clouds, flange):
     return width, [above, target, lift, target, above]
 
 
+class CountMismatch(ValueError):
+    """A segmented cloud count differs from the reference."""
+
+
+class SurfaceMismatch(ValueError):
+    """A surface discrepancy can be rechecked while stationary."""
+
+
 def check_scene(clouds, current, completed=(), pending=()):
     """Keep all target checks. Re-check placed objects as nearby obstacles."""
-    require(len(current) == len(clouds), '작업대 물체 수가 변경되었습니다.')
+    if len(current) != len(clouds):
+        raise CountMismatch(f'작업대 검출 수 불일치 | 기준 {len(clouds)}개, 관측 {len(current)}개')
     # Bidirectional comparison also rejects a newly occluded or rotated object.
     remaining = list(current)
+    mismatches = []
     for number, a in enumerate(clouds, 1):
         k = min(range(len(remaining)), key=lambda i: np.linalg.norm(remaining[i].mean(0)-a.mean(0)))
         b = remaining.pop(k)
         delta = np.linalg.norm(a.mean(0)-b.mean(0))
+        # Recheck every live neighbor, including objects still awaiting a pick.
+        for target_id, above, grasp in pending:
+            if target_id == number:
+                continue
+            tip = grasp[:3, 3] - [0, 0, OPEN_TIP_M]
+            yaw = np.degrees(np.arctan2(grasp[1, 0], grasp[0, 0]))
+            gap = sweep_clearance_mm(b*1000, tip*1000, yaw)
+            require(gap >= MIN_NEIGHBOR_MM and b[:, 2].max() <= above[2, 3]-.25,
+                    f'물체 {number}가 물체 {target_id} 접근 영역과 간섭합니다. '
+                    f'수평 여유 {gap:.1f} mm, 상공 높이도 확인하세요.')
         if number in completed and pending:
             # A placed object can turn, but must remain upright in its own area.
             require(delta < .015 and abs(np.percentile(a[:, 2], 97)-np.percentile(b[:, 2], 97)) < .005,
@@ -110,36 +142,86 @@ def check_scene(clouds, current, completed=(), pending=()):
             for x, y in ((a, b), (b, a)):
                 require(np.percentile(cKDTree(x).query(y)[0], 95) < .015,
                         f'완료 물체 {number} 표면 변경. 다시 스캔하세요.')
-            for target in pending:
-                # Check the live cloud against every remaining vertical approach.
-                require(np.min(np.linalg.norm(b[:, :2]-target[:2, 3], axis=1)) >= .095
-                        and b[:, 2].max() <= target[2, 3]-.25,
-                        f'완료 물체 {number}가 다음 접근 영역과 간섭합니다.')
             continue
         require(delta < .005, f'물체 {number} 중심 이동 {delta*1000:.1f} mm. 다시 스캔하세요.')
-        for x, y in ((a, b), (b, a)):
-            require(np.percentile(cKDTree(x).query(y)[0], 95) < .006,
-                    f'물체 {number} 표면 불일치. 다시 스캔하세요.')
+        error = max(np.percentile(cKDTree(x).query(y)[0], 95) for x, y in ((a, b), (b, a)))
+        require(np.isfinite(error), f'물체 {number} 표면 좌표 오류')
+        if error >= .006:
+            mismatches.append(f'물체 {number} 표면 불일치 (95백분위 {error*1000:.2f} mm, '
+                              f'기준 6 mm 미만, 중심 차이 {delta*1000:.2f} mm)')
+    # Finish all movement and clearance checks before considering another frame.
+    if mismatches:
+        raise SurfaceMismatch(' / '.join(mismatches))
 
 
 def verify_live(camera, node, config, clouds, completed=(), pending=()):
-    start = node.get_clock().now().nanoseconds
-    deadline = time.monotonic()+4
+    def observe(depth):
+        points, objects = segment(camera, depth, config)
+        return [points[obj.pixels] for obj in objects]
+
+    print(f'작업대 깊이 확인 중 | {DEPTH_FRAMES}장씩 중앙값 계산', flush=True)
+    clock = node.get_clock()
+    stamp = clock.now().nanoseconds
+    deadline = time.monotonic()+10
     count = 0
+    rejected = 0
+    count_miss = False
+    last_error = None
+    frames = []
+    discarded = 0
     while time.monotonic() < deadline:
         frame = camera.read()
-        if frame is None or camera.stamp_ns <= start:
-            time.sleep(.02)
+        if frame is None or camera.stamp_ns <= stamp:
+            time.sleep(.005)
             continue
-        start = camera.stamp_ns
-        require(abs(node.get_clock().now().nanoseconds-start) < 500_000_000 and
-                workspace.load(camera) == config, '작업대 카메라 시간 또는 영역 불일치')
-        points, objects = segment(camera, frame[1], config)
-        check_scene(clouds, [points[obj.pixels] for obj in objects], completed, pending)
+        stamp = camera.stamp_ns
+        age = clock.now().nanoseconds-stamp
+        require(age > -500_000_000 and workspace.load(camera) == config,
+                '작업대 카메라 시간 또는 영역 불일치')
+        if age >= 500_000_000:
+            continue
+        # Keep the 2 s span limit. Expire old samples instead of aborting
+        # the entire pick sequence on a transient camera gap.
+        while frames and stamp-frames[0][0] > 2_000_000_000:
+            frames.pop(0)
+            discarded += 1
+            count = 0
+            if discarded == 1:
+                print('작업대 깊이 수신 지연 | 정지 상태에서 최신 영상 수집 중', flush=True)
+        frames.append((stamp, frame[1]))
+        if len(frames) < DEPTH_FRAMES:
+            continue
+        observed = observe(median_depth([depth for _, depth in frames]))
+        frames.clear()
+        source = '15장 중앙값'
+        try:
+            check_scene(clouds, observed, completed, pending)
+            # A late movement must not be hidden by the temporal median.
+            # Match the latest frame to the median using the same strict limits.
+            source = '마지막 원본 영상'
+            check_scene(observed, observe(frame[1]), (), pending)
+        except (CountMismatch, SurfaceMismatch) as exc:
+            if isinstance(exc, CountMismatch) and count_miss:
+                raise CountMismatch(f'{source} | {exc} | 두 묶음 연속 불일치. '
+                                    '작업 영역과 깊이 영상을 확인하세요.') from exc
+            count_miss = isinstance(exc, CountMismatch)
+            count = 0
+            rejected += 1
+            last_error = f'{source} | {exc}'
+            if rejected == 1 or count_miss:
+                print(f'정지 상태에서 새 영상 확인 중 | {last_error}', flush=True)
+            if rejected >= 6:
+                break
+            continue
+        require(abs(clock.now().nanoseconds-stamp) < 500_000_000, '검증 중 깊이 영상 지연')
+        count_miss = False
         count += 1
-        if count == 2:
+        if count == 2 and time.monotonic() <= deadline:
+            print('표면 확인 완료 | 15장 중앙값 연속 2회 통과', flush=True)
             return
-    raise ValueError('최신 worktable RGB 및 정렬 깊이 2장 필요')
+    if last_error:
+        raise ValueError(f'{last_error} | 중앙값 연속 2회 확인 실패. 다시 스캔하세요.')
+    raise ValueError(f'작업대 깊이 수집 시간 초과 | {count}/2회 통과, 최근 2초 내 {len(frames)}/15장, 만료 {discarded}장')
 
 
 def command(motion, client, text):
@@ -302,7 +384,7 @@ def sequence(jobs, visit, verify, pick_all):
 def run(node, feedback, scene, execute, pick_all=False):
     config, clouds, front, front_pose, jobs = scene
     motion = Replay(node, feedback)
-    camera = Camera(node)
+    camera = Camera(node, depth_only=True)
     cart = node.create_client(GetCartesianPath, '/compute_cartesian_path')
     fk = node.create_client(GetPositionFK, '/compute_fk')
     gripper = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
@@ -316,8 +398,11 @@ def run(node, feedback, scene, execute, pick_all=False):
     def at_front(completed=()):
         require(np.max(abs(motion.measured()-front)) < .01, '스캔 정면 자세에서 시작하세요.')
         require(opening(send) >= 98, 'AG95 완전 열림 필요')
-        pending = [targets[0] for number, _, targets in jobs if number not in completed]
+        pending = [(number, targets[0], targets[1]) for number, _, targets in jobs
+                   if number not in completed]
+        pose_check(feedback.at_rest(node.get_clock().now().nanoseconds)[0], front_pose)
         verify_live(camera, node, config, clouds, completed, pending)
+        require(np.max(abs(motion.measured()-front)) < .01, '깊이 확인 중 정면 자세 변경')
 
     try:
         for client in (cart, fk, gripper):

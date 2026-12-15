@@ -17,7 +17,7 @@ from moveit_msgs.msg import DisplayTrajectory
 from moveit_msgs.srv import GetPositionIK, GetPositionFK
 from scipy.spatial.transform import Rotation
 
-from camera import Camera, ROOT
+from camera import Camera, ROOT, DEPTH_FRAMES, median_depth
 import workspace
 
 sys.path.insert(0, str(ROOT / "calibration/eye_in_hand"))
@@ -205,6 +205,37 @@ def clearance(fixed, depth, config):
     return max(.32, highest + .26)
 
 
+def capture_worktable(camera, motion, after, target, config, minimum_z):
+    """Use the same depth estimator as live validation, only at the fixed view."""
+    image, depth, _, _ = capture(camera, motion.feedback, after, target)
+    frames = [depth]
+    first = stamp = camera.stamp_ns
+    deadline = time.monotonic()+3
+    while len(frames) < DEPTH_FRAMES:
+        if motion.stop.is_set():
+            raise ValueError("중단 요청")
+        if time.monotonic() >= deadline:
+            raise ValueError(f"작업대 깊이 수집 시간 초과 {len(frames)}/{DEPTH_FRAMES}")
+        pair = camera.read()
+        if pair is None or camera.stamp_ns <= stamp:
+            time.sleep(.005)
+            continue
+        stamp = camera.stamp_ns
+        if stamp-first > 2_000_000_000:
+            raise ValueError("작업대 깊이 수집 지연")
+        image, depth = pair
+        frames.append(depth)
+    flange, joints = motion.feedback.at_rest(stamp)
+    if not np.allclose(joints, target, atol=.01, rtol=0):
+        raise ValueError("작업대 촬영 중 자세 변경")
+    filtered = median_depth(frames)
+    # Keep the original height checks on raw depth as well.
+    for sample in (frames[0], frames[-1], filtered):
+        if clearance(camera, sample, config) > minimum_z:
+            raise ValueError("물체 높이가 변경됐습니다. 다시 계획하세요.")
+    return image, filtered, flange, joints
+
+
 def scan(motion, fixed, wrist, plans, config, minimum_z):
     results = HERE / "result"
     results.mkdir(exist_ok=True)
@@ -224,9 +255,7 @@ def scan(motion, fixed, wrist, plans, config, minimum_z):
             return
         after = motion.node.get_clock().now().nanoseconds
         if name == "front":
-            fixed_frame = capture(fixed, motion.feedback, after, target)
-            if clearance(fixed, fixed_frame[1], config) > minimum_z:
-                raise ValueError("물체 높이가 변경됐습니다. 다시 계획하세요.")
+            fixed_frame = capture_worktable(fixed, motion, after, target, config, minimum_z)
             save_view(folder, "worktable", fixed, fixed_frame, fixed.transform)
         if name.startswith("via"):
             continue

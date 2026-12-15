@@ -189,15 +189,19 @@ class PlacedObjectTest(unittest.TestCase):
         moved = a + [.009, 0, 0]
         above = np.eye(4)
         above[:3, 3] = [.2, 0, .36]
-        check_scene([a,b], [b,moved], (1,), [above])
+        grasp = above.copy()
+        grasp[2, 3] = .19
+        pending = [(2, above, grasp)]
+        check_scene([a,b], [b,moved], (1,), pending)
         with self.assertRaises(ValueError):
-            check_scene([a,b], [moved,b], (), [above])
+            check_scene([a,b], [moved,b], (), pending)
         for bad in (a+[.02,0,0], a+[0,0,.009]):
             with self.assertRaises(ValueError):
-                check_scene([a,b], [bad,b], (1,), [above])
+                check_scene([a,b], [bad,b], (1,), pending)
         above[0,3] = .1
+        grasp[0,3] = .1
         with self.assertRaises(ValueError):
-            check_scene([a,b], [moved,b], (1,), [above])
+            check_scene([a,b], [moved,b], (1,), pending)
 
     def test_hex_yaw_from_projected_edges(self):
         import cv2
@@ -212,3 +216,163 @@ class PlacedObjectTest(unittest.TestCase):
         axes = hex_axes(image,k,np.zeros(5),pose,np.zeros(3))
         np.testing.assert_allclose(axes, [9,69,129], atol=2)
         self.assertIsNone(hex_axes(image,k,np.zeros(5),pose,np.array([100,0,0])))
+
+
+class LyingHexTest(unittest.TestCase):
+    def test_end_axis_without_lower_half(self):
+        from grasp_planning import lying_hex_axes, candidate
+        # Regular hex on one flat face. Only roof and upper slopes are visible.
+        x, y = np.mgrid[-25:26, -36:37]
+        z = np.sqrt(3)*(36-np.maximum(0, abs(y)-18))
+        cloud = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+        for yaw in (0, 38, 79, 122, 179):
+            c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
+            points = cloud @ np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
+            axes = lying_hex_axes(points, np.zeros(3))
+            self.assertIn(yaw, axes)
+            # Without end-face observations a ridge must not be substituted.
+            self.assertIsNone(candidate(points, np.empty((0, 3)), np.zeros(3), 30, axes))
+
+    def test_vertical_walls(self):
+        from grasp_planning import lying_hex_axes
+        x, z = np.mgrid[-25:26, 20:65]
+        cloud = np.column_stack((x.ravel(), np.full(x.size, 32), z.ravel()))
+        walls = np.vstack((cloud, cloud*[1, -1, 1]))
+        self.assertIsNone(lying_hex_axes(walls, np.zeros(3)))
+
+
+class SweepTest(unittest.TestCase):
+    def test_direction_extension_and_height(self):
+        from grasp_planning import sweep_clearance_mm as gap
+        tip = np.array([600., 20., 30.])
+        def check(point, yaw=0):
+            return gap(np.array([point])+tip, tip, yaw)
+        self.assertEqual(check([89, 0, 0]), 7)
+        self.assertGreater(check([89, 0, 0], 90), 10)
+        self.assertEqual(check([89, 0, 0], 180), 7)
+        self.assertEqual(check([62, 0, -24]), 2)
+        self.assertEqual(check([0, 30, 30]), 3)
+        self.assertEqual(check([0, 89, 110]), 0)
+        self.assertTrue(np.isinf(check([0, 0, -35])))
+        with self.assertRaises(ValueError):
+            check([np.nan, 0, 0])
+
+    def test_live_neighbor_inside_margin_before_first_pick(self):
+        target = np.zeros((50, 3))
+        other = target + [.089, 0, 0]
+        above, grasp = np.eye(4), np.eye(4)
+        above[2, 3], grasp[2, 3] = .36, .19
+        clouds = [target, other]
+        pending = [(1, above, grasp)]
+        with self.assertRaisesRegex(ValueError, '간섭'):
+            check_scene(clouds, clouds, (), pending)
+        grasp[:2, :2] = [[0, -1], [1, 0]]
+        check_scene(clouds, clouds, (), pending)
+
+
+class SurfaceRecheckTest(unittest.TestCase):
+    @staticmethod
+    def verify(shifts, delay_at=None):
+        from unittest.mock import Mock
+        from pick_one import verify_live
+        camera, node = Mock(), Mock()
+        node.get_clock().now().nanoseconds = 100
+        cloud = np.zeros((100, 3))
+        frames = []
+        for shift in shifts:
+            if shift == 'extra':
+                repeated = np.vstack((cloud, cloud + [.2, 0, 0]))
+                frames.append((repeated, [Mock(pixels=slice(100)), Mock(pixels=slice(100, None))]))
+                continue
+            if shift == 'missing':
+                frames.append((cloud, []))
+                continue
+            observed = cloud.copy()
+            observed[:10, 0] = shift
+            frames.append((observed, [Mock(pixels=slice(None))]))
+
+        def read():
+            camera.stamp_ns += 2_100_000_000 if camera.read.call_count == delay_at else 1
+            node.get_clock().now().nanoseconds = camera.stamp_ns
+            return None, np.ones((3, 4), dtype=np.float32)
+
+        camera.stamp_ns = 100
+        camera.read.side_effect = read
+        with patch('pick_one.workspace.load', return_value={}), patch('pick_one.segment', side_effect=frames):
+            verify_live(camera, node, {}, [cloud])
+        return camera.read.call_count
+
+    def test_surface_spike_resets_consecutive_count(self):
+        self.assertEqual(self.verify([0, 0, .007, 0, 0, 0, 0]), 60)
+
+    def test_transient_extra_cloud_resets_both_checks(self):
+        self.assertEqual(self.verify([0, 0, 'extra', 0, 0, 0, 0]), 60)
+
+    def test_transient_raw_count_requires_two_fresh_batches(self):
+        self.assertEqual(self.verify([0, 'extra', 0, 0, 0, 0]), 45)
+
+    def test_repeated_count_mismatch_stops(self):
+        for measurements in (['extra', 'extra'], ['missing', 'missing'], [0, 'extra', 'extra']):
+            with self.assertRaisesRegex(ValueError, '두 묶음 연속 불일치'):
+                self.verify(measurements)
+
+    def test_slow_batch_expires_and_restarts_both_checks(self):
+        self.assertEqual(self.verify([0]*6, delay_at=20), 49)
+
+    def test_persistent_surface_error_stops(self):
+        with self.assertRaisesRegex(ValueError, '7.00 mm.*다시 스캔'):
+            self.verify([.007]*6)
+
+    def test_center_change_is_not_retried(self):
+        with self.assertRaisesRegex(ValueError, '중심 이동'):
+            self.verify([.060])
+
+    def test_surface_spike_cannot_mask_other_motion(self):
+        a = np.zeros((100, 3))
+        b = a + [.2, 0, 0]
+        spike = a.copy()
+        spike[:10, 0] = .007
+        with self.assertRaisesRegex(ValueError, '물체 2 중심 이동'):
+            check_scene([a, b], [spike, b+[.009, 0, 0]])
+
+    def test_recent_motion_is_not_hidden(self):
+        with self.assertRaisesRegex(ValueError, '중심 이동'):
+            self.verify([0, .060])
+
+    def test_invalid_depth_majority_and_even_median(self):
+        from pick_one import median_depth
+        frames = np.zeros((15, 1, 4), dtype=np.float32)
+        frames[:7, 0, 0] = .5
+        frames[:8, 0, 1] = np.arange(1, 9)*.1
+        frames[:8, 0, 2] = .5
+        frames[8:, 0, 2] = .7
+        frames[:4, 0, 3] = np.nan
+        frames[4:8, 0, 3] = np.inf
+        frames[8:, 0, 3] = .6
+        np.testing.assert_allclose(median_depth(frames), [[0, .45, .5, 0]])
+        with self.assertRaises(ValueError):
+            median_depth(frames[:14])
+
+
+class WorktableDepthTest(unittest.TestCase):
+    def test_duplicate_stamp_and_raw_clearance(self):
+        from unittest.mock import Mock
+        from scanning import capture_worktable
+        motion, camera = Mock(), Mock()
+        motion.stop.is_set.return_value = False
+        target = np.zeros(6)
+        motion.feedback.at_rest.return_value = np.eye(4), target
+        camera.stamp_ns = 1
+        stamps = iter([1, *range(2, 16)])
+
+        def read():
+            camera.stamp_ns = next(stamps)
+            return None, np.full((2, 2), camera.stamp_ns, dtype=np.float32)
+
+        camera.read.side_effect = read
+        sample = (None, np.ones((2, 2)), np.eye(4), target)
+        with patch('scanning.capture', return_value=sample), patch('scanning.clearance', return_value=.3) as clear:
+            _, depth, *_ = capture_worktable(camera, motion, 0, target, {}, .4)
+        np.testing.assert_array_equal(depth, np.full((2, 2), 8.))
+        self.assertEqual(clear.call_count, 3)
+        motion.feedback.at_rest.assert_called_once_with(15)

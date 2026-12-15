@@ -14,18 +14,41 @@ CALIBRATION = ROOT / "calibration/worktable/result/result.json"
 FRAME = "worktable_color_optical_frame"
 
 
+DEPTH_FRAMES = 15
+
+
+def median_depth(frames):
+    """Median of valid metre readings. Require a strict majority per pixel."""
+    if len(frames) != DEPTH_FRAMES:
+        raise ValueError('깊이 영상 수집 미완료')
+    stack = np.stack(frames, axis=-1)
+    stack[(stack <= 0) | ~np.isfinite(stack)] = np.inf
+    stack.sort(axis=-1)
+    count = np.isfinite(stack).sum(axis=-1)
+    indices = np.stack((np.maximum(count-1, 0)//2, count//2), axis=-1)
+    middle = np.take_along_axis(stack, indices, axis=-1).mean(axis=-1)
+    middle[count <= DEPTH_FRAMES//2] = 0
+    return middle
+
+
 class Camera:
-    def __init__(self, node, name="worktable"):
+    def __init__(self, node, name="worktable", *, depth_only=False):
         calibration = json.loads(CALIBRATION.read_text())
         if (calibration["parent"], calibration["child"], calibration["units"]) != ("base_link", FRAME, "m"):
             raise ValueError("Worktable 보정 좌표계와 단위를 확인하세요.")
         self.transform = np.asarray(calibration["parent_T_child"])
         self.info = self.signature = None
         self.frame_id = name + "_color_optical_frame"
-        self.queue = deque(maxlen=1)
+        self.depth_only = depth_only
+        self.queue = deque(maxlen=5 if depth_only else 1)
         self.preview_rgb = None
         prefix = f"/camera/{name}/"
         node.create_subscription(CameraInfo, prefix+"color/camera_info", self.set_info, qos_profile_sensor_data)
+        if depth_only:
+            # Registered depth uses color intrinsics but does not need RGB pixels.
+            node.create_subscription(Image, prefix+"aligned_depth_to_color/image_raw",
+                                     lambda depth: self.receive(None, depth), qos_profile_sensor_data)
+            return
         self.subs = [message_filters.Subscriber(node, Image, prefix+topic, qos_profile=qos_profile_sensor_data)
                      for topic in ("color/image_raw", "aligned_depth_to_color/image_raw")]
         self.sync = message_filters.ApproximateTimeSynchronizer(self.subs, 5, .04)
@@ -53,12 +76,13 @@ class Camera:
     def read(self):
         if not self.queue:
             return None
-        rgb, depth, info = self.queue.pop()
+        rgb, depth, info = self.queue.popleft()
         self.stamp_ns = depth.header.stamp.sec*10**9 + depth.header.stamp.nanosec
-        shape = (rgb.height, rgb.width)
-        if any((m.height, m.width) != shape or m.header.frame_id != self.frame_id for m in (rgb, depth, info)):
+        shape = (depth.height, depth.width)
+        messages = (depth, info) if self.depth_only else (rgb, depth, info)
+        if any((m.height, m.width) != shape or m.header.frame_id != self.frame_id for m in messages):
             raise ValueError("컬러와 정렬 깊이의 크기 또는 좌표계가 다릅니다.")
-        if info.distortion_model != "plumb_bob" or rgb.encoding not in ("rgb8", "bgr8") or depth.encoding not in ("16UC1", "32FC1"):
+        if info.distortion_model != "plumb_bob" or depth.encoding not in ("16UC1", "32FC1"):
             raise ValueError("카메라 보정 모델 또는 이미지 형식을 확인하세요.")
         signature = dict(shape=list(shape), k=list(info.k), d=list(info.d), transform=self.transform.tolist())
         if self.signature is None:
@@ -73,7 +97,7 @@ class Camera:
             self.origin = self.transform[:3, 3]
         elif signature != self.signature:
             raise ValueError("카메라 설정 변경 감지. 재실행 후 영역을 등록하세요.")
-        frame = self.color_image(rgb)
+        frame = None if self.depth_only else self.color_image(rgb)
         dtype = np.dtype((">" if depth.is_bigendian else "<") + ("u2" if depth.encoding == "16UC1" else "f4"))
         z = np.ndarray(shape, dtype, depth.data, strides=(depth.step, dtype.itemsize)).astype(np.float32)
         if depth.encoding == "16UC1":
