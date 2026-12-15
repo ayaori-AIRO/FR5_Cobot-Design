@@ -5,7 +5,6 @@ import time
 from threading import Thread
 
 import numpy as np
-import open3d as o3d
 import rclpy
 from fairino_msgs.srv import RemoteCmdInterface
 from geometry_msgs.msg import Pose
@@ -16,18 +15,13 @@ from scipy.spatial import cKDTree
 
 from camera import Camera, DEPTH_FRAMES, median_depth
 from scanning import FlangeFeedback, JOINTS, Replay, workspace
-from reconstruction import latest, read_view
-from grasp_planning import (MIN_FLOOR_GAP_MM, MIN_NEIGHBOR_MM, OPEN_TIP_M,
-                            floor_gap_mm, sweep_clearance_mm)
+from reconstruction import latest, load_shapes, read_view
+from grasp_planning import (pick_targets, MIN_NEIGHBOR_MM, OPEN_TIP_M,
+                            require, sweep_clearance_mm)
 from segmentation import segment
 
 JAW = 'ag95_left_outer_knuckle_joint'
 STAGES = ('상공 접근', '수직 하강', '50 mm 상승', '제자리 복귀', '수직 후퇴')
-
-
-def require(ok, message):
-    if not ok:
-        raise ValueError(message)
 
 
 def load_batch(number=None, pick_all=False):
@@ -46,13 +40,9 @@ def load_batch(number=None, pick_all=False):
             "스캔 물체 번호 누락 또는 중복. 다시 복원하세요.")
     selected = select_rows(rows, number, pick_all)
     print(folder, flush=True)
-    # Also validate older saved candidates against all reconstructed views.
-    merged = []
-    for number, cloud in enumerate(clouds, 1):
-        path = folder/'objects'/f'object_{number:02}.ply'
-        model = o3d.io.read_point_cloud(str(path))
-        require(model.has_points(), f'물체 {number} 복원 점군 누락. 다시 복원하세요.')
-        merged.append(np.vstack((cloud, np.asarray(model.points))))
+    # Keep the worktable observation separate for live scene verification.
+    merged = load_shapes(folder)
+    require(len(merged) == len(objects), '작업대와 복원 물체 수 불일치. 다시 복원하세요.')
     jobs = [(item["id"], *pick_targets(item, config, objects, merged, flange)) for item in selected]
     return config, clouds, front, flange, jobs
 
@@ -70,42 +60,6 @@ def load_scene(number):
     return config, clouds, front, *jobs[0][1:]
 
 
-def pick_targets(item, config, objects, clouds, flange):
-    i, g = item['id']-1, item['grasp']
-    top = np.array(g['top_center_mm'])/1000
-    tip = np.array(g['tip_center_mm'])/1000
-    width = g['width_mm']
-    require(0 <= i < len(objects) and np.linalg.norm(objects[i].center-top) < .008
-            and np.linalg.norm(tip[:2]-top[:2]) <= .0061 and .0199 <= top[2]-tip[2] <= .0301
-            and 12 <= width <= 85 and 0 <= g['closing_yaw_deg'] < 180, '파지 후보와 스캔 불일치')
-    plane = np.array(config['plane'])
-    # The AG95 four-bar linkage extends by up to 16.4 mm on closure.
-    gap = floor_gap_mm(g['tip_center_mm'], g['closing_yaw_deg'], plane)
-    require(gap >= MIN_FLOOR_GAP_MM,
-            f'물체 {i+1} 바닥 여유 {gap:.1f} mm, 최소 {MIN_FLOOR_GAP_MM:g} mm 필요. '
-            'reconstruction.py --no-view로 파지점을 다시 계산하세요.')
-    neighbors = np.vstack([np.empty((0, 3)), *clouds[:i], *clouds[i+1:]])
-    gap = sweep_clearance_mm(neighbors*1000, g['tip_center_mm'], g['closing_yaw_deg'])
-    require(gap >= MIN_NEIGHBOR_MM,
-            f'물체 {i+1} 그리퍼 주변 여유 {gap:.1f} mm, 최소 {MIN_NEIGHBOR_MM:g} mm 필요')
-    if np.isfinite(gap):
-        print(f'물체 {i+1} | 관측 점군 기준 그리퍼 주변 여유 {gap:.1f} mm')
-    yaw = np.radians(g['closing_yaw_deg'])
-    start = np.arctan2(flange[1, 0], flange[0, 0])
-    yaw = start + (yaw-start+np.pi/2) % np.pi - np.pi/2
-    target = np.eye(4)
-    target[:3, :3] = Rotation.from_euler('xyz', [np.pi, 0, yaw]).as_matrix()
-    # Fully open AG95 pad extremity from the local visual STL and linkage.
-    target[:3, 3] = tip + [0, 0, OPEN_TIP_M]
-    above = target.copy()
-    above[2, 3] = max(target[2, 3]+.09, max(p[:, 2].max() for p in clouds)+.26)
-    require(above[2, 3] <= flange[2, 3] and target[2, 3] > .18, '접근 높이 범위 초과')
-    lift = target.copy()
-    lift[2, 3] += .05
-    print(f'물체 {i+1} | 손끝 mm {np.round(tip*1000, 1)} | 예상 폭 {width:.1f} mm')
-    return width, [above, target, lift, target, above]
-
-
 class CountMismatch(ValueError):
     """A segmented cloud count differs from the reference."""
 
@@ -120,14 +74,17 @@ def check_scene(clouds, current, completed=(), pending=()):
         raise CountMismatch(f'작업대 검출 수 불일치 | 기준 {len(clouds)}개, 관측 {len(current)}개')
     # Bidirectional comparison also rejects a newly occluded or rotated object.
     remaining = list(current)
+    ordered = []
     mismatches = []
     for number, a in enumerate(clouds, 1):
         k = min(range(len(remaining)), key=lambda i: np.linalg.norm(remaining[i].mean(0)-a.mean(0)))
         b = remaining.pop(k)
+        ordered.append(b)
         delta = np.linalg.norm(a.mean(0)-b.mean(0))
         # Recheck every live neighbor, including objects still awaiting a pick.
         for target_id, above, grasp in pending:
-            if target_id == number:
+            # Inclined paths use full 3D checks in tilt_execute.recheck.
+            if target_id == number or grasp is None:
                 continue
             tip = grasp[:3, 3] - [0, 0, OPEN_TIP_M]
             yaw = np.degrees(np.arctan2(grasp[1, 0], grasp[0, 0]))
@@ -152,6 +109,7 @@ def check_scene(clouds, current, completed=(), pending=()):
     # Finish all movement and clearance checks before considering another frame.
     if mismatches:
         raise SurfaceMismatch(' / '.join(mismatches))
+    return ordered
 
 
 def verify_live(camera, node, config, clouds, completed=(), pending=()):
@@ -195,11 +153,11 @@ def verify_live(camera, node, config, clouds, completed=(), pending=()):
         frames.clear()
         source = '15장 중앙값'
         try:
-            check_scene(clouds, observed, completed, pending)
+            ordered = check_scene(clouds, observed, completed, pending)
             # A late movement must not be hidden by the temporal median.
             # Match the latest frame to the median using the same strict limits.
             source = '마지막 원본 영상'
-            check_scene(observed, observe(frame[1]), (), pending)
+            recent = check_scene(ordered, observe(frame[1]), (), pending)
         except (CountMismatch, SurfaceMismatch) as exc:
             if isinstance(exc, CountMismatch) and count_miss:
                 raise CountMismatch(f'{source} | {exc} | 두 묶음 연속 불일치. '
@@ -218,7 +176,7 @@ def verify_live(camera, node, config, clouds, completed=(), pending=()):
         count += 1
         if count == 2 and time.monotonic() <= deadline:
             print('표면 확인 완료 | 15장 중앙값 연속 2회 통과', flush=True)
-            return
+            return ordered, recent
     if last_error:
         raise ValueError(f'{last_error} | 중앙값 연속 2회 확인 실패. 다시 스캔하세요.')
     raise ValueError(f'작업대 깊이 수집 시간 초과 | {count}/2회 통과, 최근 2초 내 {len(frames)}/15장, 만료 {discarded}장')
@@ -366,7 +324,7 @@ def perform(move, send, width):
     check_held(send, held)
     grip(send)
     move(4)
-    print('제자리 놓기 및 수직 후퇴 완료')
+    print('제자리 놓기 및 후퇴 완료')
 
 
 def sequence(jobs, visit, verify, pick_all):
@@ -485,12 +443,32 @@ def run(node, feedback, scene, execute, pick_all=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument('--all', action='store_true', help='전체 물체를 점수순으로 한 번씩 처리하고 정면 복귀')
+    selection.add_argument('--all', action='store_true', help='전체 순차 파지 · 누운 육각기둥은 경사 우선, 나머지는 일반 파지')
     selection.add_argument('--id', type=int, help='최신 스캔 물체 번호. 기본은 최고 점수')
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--execute', action='store_true', help='미리보기 후 A 입력 시 실물 동작')
     mode.add_argument('--offline', action='store_true', help='로봇 연결 없이 저장된 좌표 확인')
+    mode.add_argument('--tilt-preview', action='store_true', help='--id로 누운 육각기둥 하나의 경사 우선·복원 파지점 대체 경로 표시')
+    mode.add_argument('--tilt-execute', action='store_true', help='--id 한 개 경사 우선·복원 파지점 대체 파지, 경로 표시 후 A 입력 시 실물 실행')
     args = parser.parse_args()
+    if args.all and not args.offline and not (args.tilt_execute or args.tilt_preview):
+        from tilt_execute import run_tilt
+        run_tilt(latest(), None, execute=args.execute)
+        return
+    if args.all and args.offline:
+        print('저장된 일반 파지 좌표만 표시합니다. 경사 선택은 --all 미리보기에서 확인하세요.')
+    if args.tilt_execute:
+        if args.id is None or args.id < 1:
+            parser.error('--tilt-execute에는 양수 --id 하나가 필요합니다.')
+        from tilt_execute import run_tilt
+        run_tilt(latest(), args.id, execute=True)
+        return
+    if args.tilt_preview:
+        if args.id is None:
+            parser.error('--tilt-preview에는 --id가 필요합니다.')
+        from hex_tilt_preview import review
+        review(latest(), args.id, True)
+        return
     scene = load_batch(args.id, args.all)
     if args.offline:
         for number, _, targets in scene[-1]:

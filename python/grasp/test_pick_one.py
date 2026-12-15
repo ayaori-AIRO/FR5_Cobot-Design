@@ -218,29 +218,6 @@ class PlacedObjectTest(unittest.TestCase):
         self.assertIsNone(hex_axes(image,k,np.zeros(5),pose,np.array([100,0,0])))
 
 
-class LyingHexTest(unittest.TestCase):
-    def test_end_axis_without_lower_half(self):
-        from grasp_planning import lying_hex_axes, candidate
-        # Regular hex on one flat face. Only roof and upper slopes are visible.
-        x, y = np.mgrid[-25:26, -36:37]
-        z = np.sqrt(3)*(36-np.maximum(0, abs(y)-18))
-        cloud = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
-        for yaw in (0, 38, 79, 122, 179):
-            c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
-            points = cloud @ np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
-            axes = lying_hex_axes(points, np.zeros(3))
-            self.assertIn(yaw, axes)
-            # Without end-face observations a ridge must not be substituted.
-            self.assertIsNone(candidate(points, np.empty((0, 3)), np.zeros(3), 30, axes))
-
-    def test_vertical_walls(self):
-        from grasp_planning import lying_hex_axes
-        x, z = np.mgrid[-25:26, 20:65]
-        cloud = np.column_stack((x.ravel(), np.full(x.size, 32), z.ravel()))
-        walls = np.vstack((cloud, cloud*[1, -1, 1]))
-        self.assertIsNone(lying_hex_axes(walls, np.zeros(3)))
-
-
 class SweepTest(unittest.TestCase):
     def test_direction_extension_and_height(self):
         from grasp_planning import sweep_clearance_mm as gap
@@ -363,6 +340,7 @@ class WorktableDepthTest(unittest.TestCase):
         target = np.zeros(6)
         motion.feedback.at_rest.return_value = np.eye(4), target
         camera.stamp_ns = 1
+        motion.node.get_clock.return_value.now.return_value.nanoseconds = 15
         stamps = iter([1, *range(2, 16)])
 
         def read():

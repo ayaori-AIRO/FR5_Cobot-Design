@@ -32,7 +32,7 @@ def median_depth(frames):
 
 
 class Camera:
-    def __init__(self, node, name="worktable", *, depth_only=False):
+    def __init__(self, node, name="worktable", *, depth_only=False, queue_size=None):
         calibration = json.loads(CALIBRATION.read_text())
         if (calibration["parent"], calibration["child"], calibration["units"]) != ("base_link", FRAME, "m"):
             raise ValueError("Worktable 보정 좌표계와 단위를 확인하세요.")
@@ -40,7 +40,7 @@ class Camera:
         self.info = self.signature = None
         self.frame_id = name + "_color_optical_frame"
         self.depth_only = depth_only
-        self.queue = deque(maxlen=5 if depth_only else 1)
+        self.queue = deque(maxlen=queue_size or (5 if depth_only else 1))
         self.preview_rgb = None
         prefix = f"/camera/{name}/"
         node.create_subscription(CameraInfo, prefix+"color/camera_info", self.set_info, qos_profile_sensor_data)
@@ -73,10 +73,10 @@ class Camera:
         # Display the latest synchronized color without consuming the capture queue.
         return self.color_image(self.preview_rgb)
 
-    def read(self):
+    def read(self, *, latest=False):
         if not self.queue:
             return None
-        rgb, depth, info = self.queue.popleft()
+        rgb, depth, info = self.queue.pop() if latest else self.queue.popleft()
         self.stamp_ns = depth.header.stamp.sec*10**9 + depth.header.stamp.nanosec
         shape = (depth.height, depth.width)
         messages = (depth, info) if self.depth_only else (rgb, depth, info)

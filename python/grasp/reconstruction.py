@@ -11,6 +11,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 from segmentation import segment
+from silhouette import outline, filter_pixels, depth_evidence
 from grasp_planning import markers, plan
 
 RESULTS = Path(__file__).resolve().parent / "result"
@@ -23,12 +24,23 @@ VIEWS = {
 }
 
 
+def newest_scan():
+    files = list(RESULTS.glob("scan_*/workspace.json"))
+    if not files:
+        raise ValueError("촬영 폴더가 없습니다.")
+    return max(files, key=lambda p: p.stat().st_mtime_ns).parent
+
+
+def missing_views(folder):
+    return [name for name in VIEWS if not (folder/f"{name}.npz").is_file()]
+
+
 def latest():
-    for top in sorted(RESULTS.glob("scan_*/top.npz"), key=lambda p: p.stat().st_mtime, reverse=True):
-        folder = top.parent
-        if all((folder / f"{name}.npz").is_file() for name in VIEWS) and (folder / "workspace.json").exists():
-            return folder
-    raise ValueError("다섯 시점이 저장된 촬영 폴더가 없습니다.")
+    folder = newest_scan()
+    missing = missing_views(folder)
+    if missing:
+        raise ValueError(f"{folder.name} 촬영 미완료 ({', '.join(missing)} 누락). 다시 스캔하세요.")
+    return folder
 
 
 def read_view(folder, name, config):
@@ -86,40 +98,93 @@ def write_cloud(path, cloud):
         raise OSError(f"점군 저장 실패 {path}")
 
 
+def load_shapes(folder):
+    """Load the same filtered per-object points as the RGB view, in metres."""
+    report = json.loads((folder/'reconstruction.json').read_text())
+    items = report.get('objects', [])
+    if (report.get('frame') != 'base_link' or report.get('units') != 'm'
+            or report.get('missing_views') or not items
+            or [item.get('id') for item in items] != list(range(1, len(items)+1))):
+        raise ValueError('복원 좌표계, 시점 또는 물체 번호 오류. 다시 복원하세요.')
+    shapes = []
+    for item in items:
+        number = item['id']
+        path = folder/'objects'/f'object_{number:02}_shape.ply'
+        if not path.is_file() or not item.get('shape_points'):
+            raise ValueError(f'물체 {number} 정제 점군 누락. reconstruction.py --no-view로 다시 복원하세요.')
+        cloud = o3d.io.read_point_cloud(str(path))
+        xyz = np.asarray(cloud.points).copy()
+        if len(xyz) != item['shape_points'] or not np.isfinite(xyz).all():
+            raise ValueError(f'물체 {number} 정제 점군 오류. 다시 복원하세요.')
+        shapes.append(xyz)
+        print(f'물체 {number} | 충돌 검사에 복원 정제 점군 {len(xyz)}점 사용')
+    return shapes
+
+
 def reconstruct(folder):
     config = json.loads((folder / "workspace.json").read_text())
     print(folder, flush=True)
-    output = folder / "objects"
-    output.mkdir(exist_ok=True)
+    missing = missing_views(folder)
+    if "worktable" in missing or len(VIEWS)-len(missing) < 2:
+        raise ValueError("작업대 영상과 손목 영상이 필요합니다.")
+    if missing:
+        print(f"미완료 스캔 | {', '.join(missing)} 누락 | 복원 미리보기 전용, 파지점 생성 안 함")
+        folder_out = folder / "partial"
+    else:
+        folder_out = folder
+    output = folder_out / "objects"
+    output.mkdir(parents=True, exist_ok=True)
     report = {"frame": "base_link", "units": "m", "views": {}, "objects": []}
     integration = o3d.pipelines.integration
     by_view = o3d.geometry.PointCloud()
-    for name, color in VIEWS.items():
+    frames = {}
+    evidence = {}
+    for name in VIEWS:
+        if name in missing:
+            continue
         points, objects, rgb, depth, intrinsic, pose = read_view(folder, name, config)
         if name == "worktable":
             if not objects:
                 raise ValueError("기준 작업대 영상에서 물체가 검출되지 않았습니다.")
             reference = np.array([obj.center for obj in objects])
             clouds = [o3d.geometry.PointCloud() for _ in objects]
+            raw = [o3d.geometry.PointCloud() for _ in objects]
+            outlines = [{} for _ in objects]
             volumes = [integration.ScalableTSDFVolume(
                 voxel_length=.002, sdf_trunc=.008,
                 color_type=integration.TSDFVolumeColorType.RGB8,
                 depth_sampling_stride=1) for _ in objects]
         matched, shift, errors = match(reference, objects)
         pose[:3, 3] += shift
-        counts = {}
+        evidence[name] = depth_evidence(depth)
+        frames[name] = (points+shift, matched, rgb, depth, intrinsic, pose, errors, shift)
         for index, obj in matched.items():
-            pixels = obj.pixels
+            outlines[index][name] = (outline(rgb, obj.pixels), intrinsic.intrinsic_matrix, pose)
+    for name, (points, matched, rgb, depth, intrinsic, pose, errors, shift) in frames.items():
+        counts = {}
+        rejected = {}
+        depth_rejected = {}
+        for index, obj in matched.items():
+            original = o3d.geometry.PointCloud()
+            original.points = o3d.utility.Vector3dVector(points[obj.pixels])
+            original.colors = o3d.utility.Vector3dVector(rgb[obj.pixels]/255.)
+            raw[index] += original
+            stats = {}
+            pixels = filter_pixels(points, obj.pixels, name, outlines[index], evidence, stats)
+            depth_rejected[str(index+1)] = stats
+            rejected[str(index+1)] = len(original.points)-len(pixels[0])
             part = o3d.geometry.PointCloud()
-            part.points = o3d.utility.Vector3dVector(points[pixels]+shift)
+            part.points = o3d.utility.Vector3dVector(points[pixels])
             part.colors = o3d.utility.Vector3dVector(rgb[pixels]/255.)
             clouds[index] += part
-            by_view += part.voxel_down_sample(.002).paint_uniform_color(color)
+            by_view += part.voxel_down_sample(.002).paint_uniform_color(VIEWS[name])
             integrate(volumes[index], rgb, depth, pixels, intrinsic, pose)
             counts[str(index+1)] = len(part.points)
-        report["views"][name] = dict(translation_m=shift.tolist(), points_by_id=counts,
-                                     center_error_before_after_mm=errors)
-        print(f"{name:11} {len(matched)}/{len(reference)}  보정량(mm) {np.round(shift*1000, 1)}")
+        report["views"][name] = dict(translation_m=shift.tolist(), points_by_id=counts, rejected_by_id=rejected,
+                                     depth_rejected_by_id=depth_rejected, center_error_before_after_mm=errors)
+        removed = sum(sum(stats.values()) for stats in depth_rejected.values())
+        print(f"{name:11} {len(matched)}/{len(reference)}  보정량(mm) {np.round(shift*1000, 1)}"
+              f"  깊이 교차 검증 제외 {removed}점")
     merged = o3d.geometry.PointCloud()
     surface = o3d.geometry.TriangleMesh()
     for index, (cloud, volume) in enumerate(zip(clouds, volumes), 1):
@@ -132,18 +197,27 @@ def reconstruct(folder):
         mesh.remove_triangles_by_mask(np.asarray(sizes)[np.asarray(labels)] < 25)
         mesh.remove_unreferenced_vertices()
         mesh.compute_vertex_normals()
-        write_cloud(output / f"object_{index:02}.ply", cloud)
+        # Archive unfiltered observations separately for offline diagnostics.
+        obstacle = raw[index-1].voxel_down_sample(.002)
+        obstacle, _ = obstacle.remove_radius_outlier(nb_points=5, radius=.006)
+        raw[index-1] = obstacle
+        write_cloud(output / f"object_{index:02}.ply", obstacle)
+        write_cloud(output / f"object_{index:02}_shape.ply", cloud)
         if not o3d.io.write_triangle_mesh(str(output / f"object_{index:02}_mesh.ply"), mesh):
             raise OSError("물체 메시 저장 실패")
         clouds[index-1] = cloud
         merged += cloud
         surface += mesh
-        report["objects"].append(dict(id=index, points=len(cloud.points), triangles=len(mesh.triangles)))
+        report["objects"].append(dict(id=index, points=len(obstacle.points), shape_points=len(cloud.points), triangles=len(mesh.triangles)))
         print(f"물체 {index} | {len(cloud.points)}점, 삼각형 {len(mesh.triangles)}개")
+    folder = folder_out
+    report["missing_views"] = missing
     write_cloud(folder / "merged.ply", merged)
     if not o3d.io.write_triangle_mesh(str(folder / "mesh.ply"), surface):
         raise OSError("통합 메시 저장 실패")
     (folder / "reconstruction.json").write_text(json.dumps(report, indent=2))
+    if missing:
+        return [by_view], [merged], [surface]
     objects = plan(folder, clouds, config)
     preview = [merged.voxel_down_sample(.005).paint_uniform_color([.55, .67, .78])]
     preview.extend(markers(objects))
@@ -152,7 +226,8 @@ def reconstruct(folder):
 
 def show(geometries):
     view = o3d.visualization.VisualizerWithKeyCallback()
-    if not view.create_window("FR5 | 1 Views   2 RGB   3 Mesh   4 Grasp   Q Close", 1080, 720):
+    mode = "4 Grasp" if len(geometries) == 4 else "Partial scan"
+    if not view.create_window(f"FR5 | 1 Views   2 RGB   3 Mesh   {mode}   Q Close", 1080, 720):
         raise RuntimeError("Open3D 창을 열 수 없습니다.")
     try:
         options = view.get_render_option()
@@ -174,8 +249,8 @@ def show(geometries):
                 window.add_geometry(geometry, reset_bounding_box=False)
             return False
 
-        select(view, 3)
-        for index in range(4):
+        select(view, 3 if len(geometries) == 4 else 1)
+        for index in range(len(geometries)):
             view.register_key_callback(ord("1")+index, lambda win, i=index: select(win, i))
         view.run()
     finally:
@@ -188,7 +263,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-view", action="store_true")
     args = parser.parse_args()
     try:
-        geometries = reconstruct(args.folder or latest())
+        geometries = reconstruct(args.folder or newest_scan())
         if not args.no_view:
             show(geometries)
     except (OSError, ValueError, RuntimeError) as exc:

@@ -1,6 +1,7 @@
 """Offline parallel-jaw candidates for scanned objects. Geometry in mm, base_link."""
 import json
 
+from scipy.spatial.transform import Rotation
 import cv2
 import numpy as np
 import open3d as o3d
@@ -105,45 +106,7 @@ def hex_axes(image, k, distortion, pose, center_mm):
     return None
 
 
-def lying_hex_axes(points, plane):
-    """Detect a flat-resting regular hex prism using only its upper half.
-
-    None means no hex signature. An empty list vetoes ambiguous end grasps.
-    Under the flat roof the transverse span grows from one to two side
-    lengths, while the distance between the hexagonal ends stays constant.
-    """
-    h = points[:, 2] - points[:, :2] @ plane[:2] - 1000*plane[2]
-    height = np.percentile(h, 97)
-    if height < MIN_FLOOR_GAP_MM + 20:
-        return None
-    drop = (height-h)/height
-    layers = [points[(drop >= a) & (drop < b), :2]
-              for a, b in ((-.06, .08), (.14, .26), (.32, .46))]
-    if min(map(len, layers)) < 45:
-        return None
-    angles = np.radians(np.arange(180))
-    axes = np.array([np.cos(angles), np.sin(angles)])
-    bounds = np.array([np.percentile(layer @ axes, [3, 97], axis=0) for layer in layers])
-    spans = bounds[:, 1] - bounds[:, 0]
-    # Fit a common rectangle orientation across slices, independent of length.
-    costs = spans.sum(axis=0)
-    angle = int(np.argmin(costs + np.roll(costs, 90)))
-    side = height/np.sqrt(3)
-    for transverse in (angle, angle+90):
-        roof, middle, shoulder = spans[:, transverse]/side
-        if not (.70 < roof < 1.32 and 1.55 < shoulder < 2.25 and shoulder-roof > .52):
-            continue
-        axis = (transverse+90) % 180
-        left, right = (bounds[2, :, transverse]-bounds[0, :, transverse])/side
-        if not (roof < middle < shoulder and left < -.18 and right > .18
-                and np.ptp(spans[:, axis]) < .32*side):
-            return []
-        # Never fall back to a ridge if either end lacks measured contacts.
-        return [(axis+i) % 180 for i in range(-2, 3)]
-    return None
-
-
-def candidate(points, others, plane, depth, axes=None):
+def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None):
     top = np.percentile(points[:, 2], 97)
     face = points[np.abs(points[:, 2]-top) < 5]
     if len(face) < 30:
@@ -157,7 +120,10 @@ def candidate(points, others, plane, depth, axes=None):
     band = points[(points[:, 2] > tip+2) & (points[:, 2] < top-5)]
     if len(band) < 50:
         return None
-    origin = np.r_[center, (tip+top-3)/2]
+    xy = center if fixed_xy is None else np.asarray(fixed_xy)
+    if np.linalg.norm(xy-center) > 6:
+        return None
+    origin = np.r_[xy, (tip+top-3)/2]
     upper = points[points[:, 2] >= tip] - origin
     best = None
     for yaw in (range(0, 180, 3) if axes is None else axes):
@@ -173,6 +139,11 @@ def candidate(points, others, plane, depth, axes=None):
         offset = (a[0]+b[0])/2
         if not 10 < width < OPEN-8 or abs(offset) > 6 or -na @ nb < .85:
             continue
+        if fixed_xy is not None:
+            # A small lateral correction must still seat both opposing faces.
+            if abs(offset) > 2 or not a[0] < 0 < b[0]:
+                continue
+            offset = 0.
         if np.max(np.abs(upper @ basis[:, 0]-offset)) > OPEN/2-3:
             continue
         target = origin + basis[:, 0]*offset
@@ -192,6 +163,35 @@ def candidate(points, others, plane, depth, axes=None):
     return best
 
 
+def alternatives(saved, points, others, plane):
+    """Ordered vertical alternatives. Refit both contacts for every proposal."""
+    yaw = saved['closing_yaw_deg']
+    tip = np.asarray(saved['tip_center_mm'])
+    depth = round(saved['top_center_mm'][2]-tip[2])
+    for angle in (5, -5):
+        g = candidate(points, others, plane, depth, [(yaw+angle) % 180], fixed_xy=tip[:2])
+        if g:
+            yield f'닫힘축 {angle:+d}°', g
+    # Shift along the pad face, perpendicular to the closing direction.
+    a = np.radians(yaw)
+    tangent = np.array([-np.sin(a), np.cos(a)])
+    for shift in (2, -2):
+        g = candidate(points, others, plane, depth, [yaw], fixed_xy=tip[:2]+shift*tangent)
+        if g:
+            yield f'중심 {shift:+d} mm', g
+    # Keep the best supported alternative in each distinct orientation sector.
+    options = []
+    for sector in range(0, 180, 30):
+        axes = [x for x in range(sector, sector+30, 3) if abs((x-yaw+90)%180-90) >= 9]
+        for d in (30, 25, 20):
+            g = candidate(points, others, plane, d, axes)
+            if g:
+                options.append(g)
+                break
+    for g in sorted(options, key=lambda item: item['score'], reverse=True):
+        yield '다른 접촉면', g
+
+
 def plan(folder, clouds, config):
     arrays = [np.asarray(cloud.points)*1000 for cloud in clouds]
     objects = []
@@ -202,13 +202,8 @@ def plan(folder, clouds, config):
         others = np.vstack([np.empty((0, 3)), *arrays[:i], *arrays[i+1:]])
         top = np.percentile(points[:, 2], 97)
         face = points[np.abs(points[:, 2]-top) < 5]
-        axes = lying_hex_axes(points, np.asarray(config["plane"]))
-        if axes is not None:
-            if axes:
-                print(f'물체 {i+1} | 누운 육각기둥 추정, 양 끝면 닫힘축 {axes[2]}° ±2°')
-            else:
-                print(f'물체 {i+1} | 육각 단면 추정, 끝면 방향 불확실로 보류')
-        elif len(face) >= 30:
+        axes = None
+        if len(face) >= 30:
             center = cv2.minAreaRect(face[:, :2].astype('f'))[0]
             axes = hex_axes(*top_args, np.r_[center, top])
             if axes is not None:
@@ -264,3 +259,44 @@ def markers(objects):
         arrow = mesh.create_arrow(.0018, .005, .035, .012)
         arrow.rotate(mesh.get_rotation_matrix_from_xyz([np.pi, 0, 0]), center=np.zeros(3))
         yield arrow.translate(top+[0, 0, .055]).paint_uniform_color([1, .75, 0])
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def pick_targets(item, config, objects, clouds, flange):
+    i, g = item['id']-1, item['grasp']
+    top = np.array(g['top_center_mm'])/1000
+    tip = np.array(g['tip_center_mm'])/1000
+    width = g['width_mm']
+    require(0 <= i < len(objects) and np.linalg.norm(objects[i].center-top) < .008
+            and np.linalg.norm(tip[:2]-top[:2]) <= .0061 and .0199 <= top[2]-tip[2] <= .0301
+            and 12 <= width <= 85 and 0 <= g['closing_yaw_deg'] < 180, '파지 후보와 스캔 불일치')
+    plane = np.array(config['plane'])
+    # The AG95 four-bar linkage extends by up to 16.4 mm on closure.
+    gap = floor_gap_mm(g['tip_center_mm'], g['closing_yaw_deg'], plane)
+    require(gap >= MIN_FLOOR_GAP_MM,
+            f'물체 {i+1} 바닥 여유 {gap:.1f} mm, 최소 {MIN_FLOOR_GAP_MM:g} mm 필요. '
+            'reconstruction.py --no-view로 파지점을 다시 계산하세요.')
+    neighbors = np.vstack([np.empty((0, 3)), *clouds[:i], *clouds[i+1:]])
+    gap = sweep_clearance_mm(neighbors*1000, g['tip_center_mm'], g['closing_yaw_deg'])
+    require(gap >= MIN_NEIGHBOR_MM,
+            f'물체 {i+1} 그리퍼 주변 여유 {gap:.1f} mm, 최소 {MIN_NEIGHBOR_MM:g} mm 필요')
+    if np.isfinite(gap):
+        print(f'물체 {i+1} | 관측 점군 기준 그리퍼 주변 여유 {gap:.1f} mm')
+    yaw = np.radians(g['closing_yaw_deg'])
+    start = np.arctan2(flange[1, 0], flange[0, 0])
+    yaw = start + (yaw-start+np.pi/2) % np.pi - np.pi/2
+    target = np.eye(4)
+    target[:3, :3] = Rotation.from_euler('xyz', [np.pi, 0, yaw]).as_matrix()
+    # Fully open AG95 pad extremity from the local visual STL and linkage.
+    target[:3, 3] = tip + [0, 0, OPEN_TIP_M]
+    above = target.copy()
+    above[2, 3] = max(target[2, 3]+.09, max(p[:, 2].max() for p in clouds)+.26)
+    require(above[2, 3] <= flange[2, 3] and target[2, 3] > .18, '접근 높이 범위 초과')
+    lift = target.copy()
+    lift[2, 3] += .05
+    print(f'물체 {i+1} | 손끝 mm {np.round(tip*1000, 1)} | 예상 폭 {width:.1f} mm')
+    return width, [above, target, lift, target, above]

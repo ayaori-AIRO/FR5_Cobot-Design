@@ -1,8 +1,40 @@
-# FR5 로봇팔 및 카메라 실행 가이드
-http://192.168.58.2/login.html?v=1797054807001
-## 1. 새 터미널을 열 때마다
+# FR5 실행 가이드
 
-아래 세 줄을 먼저 실행합니다. 이후의 모든 상대 경로는 저장소 루트 기준입니다.
+**평소 실행 순서**는 터미널 1에서 FR5와 RViz 시작 → 터미널 2에서 카메라 시작 → 터미널 3에서 스캔 → 3D 재구성 → 파지 미리보기 → 실물 실행입니다. 처음 사용하거나 작업 영역이 바뀌었다면 스캔 전에 [작업 영역과 정면 등록](#작업-영역과-정면-등록)을 확인하세요.
+
+## 터미널 1 · FR5 드라이버, MoveIt, RViz
+
+```bash
+cd ~/FR5_Cobot-Design
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+ros2 launch fairino5_v6_moveit2_config demo.launch.py
+```
+
+RViz에서 FR5의 현재 자세와 AG95 개도를 확인합니다. **Plan**은 경로를 표시하고 **Execute**와 **Plan & Execute**는 실물 로봇을 움직입니다. [FR5 웹 제어 화면](http://192.168.58.2/login.html)도 사용할 수 있습니다.
+
+## 터미널 2 · D435i 3대 동시 실행
+
+```bash
+cd ~/FR5_Cobot-Design
+source /opt/ros/humble/setup.bash
+source install/local_setup.bash
+ros2 launch ./python/camera_live/d435i.launch.py
+```
+
+시작할 때 연결된 카메라만 실행합니다. 로그의 **D435i 카메라 시작 결과**에서 RGB, 정렬 깊이, 점군 수신 상태를 확인하세요. 스캔에는 **worktable과 wrist의 RGB 및 정렬 깊이**가 필요합니다. 적재함 카메라는 연결하지 않아도 됩니다.
+
+| 위치 | ROS 이름 | 시리얼 | RViz PointCloud2 토픽 |
+| --- | --- | --- | --- |
+| 물체 작업대 뒤 | worktable | 263622079700 | `/camera/worktable/depth/color/points` |
+| 로봇 손목 | wrist | 332322073999 | `/camera/wrist/depth/color/points` |
+| 적재함 뒤 | loading_box | 263622079687 | `/camera/loading_box/depth/color/points` |
+
+이미 실행 중인 노드는 기존 설정을 유지합니다. RGB만 켜 둔 경우 해당 드라이버를 종료한 뒤 동시 실행 명령을 다시 사용하세요. **터미널 1과 2는 작업 중 계속 열어 둡니다.**
+
+## 터미널 3 · 스캔부터 파지까지
+
+새 터미널을 열 때마다 아래 세 줄을 먼저 실행합니다. 이후 명령은 한 단계씩 실행하세요.
 
 ```bash
 cd ~/FR5_Cobot-Design
@@ -10,138 +42,131 @@ source /opt/ros/humble/setup.bash
 source install/local_setup.bash
 ```
 
-## 2. 로봇 드라이버와 RViz 실행 · 터미널 1
+> **실물 이동 전** 그리퍼가 비어 있고 완전히 열렸는지, 팔이 저장된 스캔 정면 자세인지 확인하세요. 작업대와 기둥 일부는 충돌 검사에 포함되지 않습니다. 경로에 사람·케이블·장애물이 없고 현장에서 비상정지를 조작할 수 있을 때만 진행하세요.
+
+### 1. 다각도 스캔
 
 ```bash
-ros2 launch fairino5_v6_moveit2_config demo.launch.py
+python3 python/grasp/scanning.py
 ```
 
-이 터미널을 열어 둡니다. RViz에서 실제 FR5와 AG95의 상태를 확인할 수 있습니다. AG95 피드백 노드는 함께 시작됩니다. XYZ 화살표로 반투명 목표 팔을 옮기고 **Plan**을 누르면 궤적을 확인할 수 있습니다. **Execute**는 계획한 궤적으로 실제 로봇을 움직입니다.
+1. 두 카메라 영상이 보이면 **스캔 창**에서 `P`를 눌러 RViz 경로를 확인합니다.
+2. 계획이 성공한 뒤 **스캔 창에서 `A`를 누르면 실물 이동과 촬영이 시작됩니다.** `Q`는 중단 요청입니다.
+3. 작업대 고정 카메라 1개 시점과 손목 카메라 4개 시점(정면·우측·좌측·상단)을 저장합니다. 우측에서 좌측으로 갈 때 정면을 경유합니다.
+4. 터미널에 **5개 시점 저장 및 정면 복귀 완료**가 나오면 다음 단계로 진행합니다.
 
-## 2-1. 연결된 D435i 드라이버 한 번에 실행
+결과는 `python/grasp/result/scan_*/`에 저장됩니다. 이후 파지가 끝날 때까지 물체와 매트 위치를 유지하세요.
+
+### 2. 3D 재구성과 파지점 확인
 
 ```bash
-cd ~/FR5_Cobot-Design
-source /opt/ros/humble/setup.bash
-ros2 launch ./python/camera_live/d435i.launch.py
+python3 python/grasp/reconstruction.py
 ```
 
-물체 작업대(`worktable`), 손목(`wrist`), 적재함(`loading_box`) 중 시작할 때 연결된 카메라만 실행합니다. 각 카메라의 RGB와 깊이 영상은 640×480, 30 fps이며 컬러 정렬 깊이와 포인트클라우드도 켭니다.
+최신 스캔을 사용합니다. 터미널에서 물체 번호, 손끝 중심, 닫힘축, 폭, 바닥 여유를 확인합니다. 이 단계에서는 로봇이 움직이지 않습니다.
 
-이미 실행 중인 같은 이름의 노드는 기존 설정을 사용합니다. RGB 전용으로 실행한 드라이버는 해당 터미널에서 먼저 `Ctrl+C`로 종료하세요. 통합 실행 터미널에서 `Ctrl+C`를 누르면 이번에 시작한 드라이버가 함께 종료됩니다. 추가 연결한 카메라는 명령을 다시 실행하면 인식합니다.
-
-## 2-2. 물체 작업대 카메라 드라이버 · 별도 터미널
-
-새 터미널에서 1절의 환경 설정 후 물체 작업대 뒤에 설치한 D435i를 실행합니다.
-
-```bash
-ros2 launch realsense2_camera rs_launch.py \
-  camera_name:=worktable serial_no:=_263622079700 \
-  enable_color:=true enable_depth:=true \
-  align_depth.enable:=true pointcloud.enable:=true \
-  depth_module.depth_profile:=640x480x30 rgb_camera.color_profile:=640x480x30
-```
-
-이 터미널을 열어 둡니다. RViz의 **Displays → Add → PointCloud2**에서 **Topic**을 `/camera/worktable/depth/color/points`로 설정합니다. 파지 코드가 사용하는 컬러 정렬 깊이 영상은 `/camera/worktable/aligned_depth_to_color/image_raw`로 발행됩니다.
-
-## 3. 카메라 캘리브레이션 · 터미널 2와 3
-
-터미널 1을 실행한 상태에서 아래 두 절차 중 사용할 카메라 하나를 선택합니다. 터미널 2에서는 카메라를 켜 두고, 터미널 3에서는 해당 카메라의 보정 프로그램을 실행합니다.
-
-### 손목 D435i · Eye-in-Hand
-
-ChArUco 보정판을 작업대에 고정하고 손목 카메라에서 보이도록 합니다.
-
-터미널 2에서 손목 카메라를 실행합니다.
-
-```bash
-ros2 launch realsense2_camera rs_launch.py camera_name:=wrist serial_no:=_332322073999 enable_depth:=false rgb_camera.color_profile:=640x480x30
-```
-
-터미널 3에서 자동 보정을 실행합니다.
-
-```bash
-python3 python/calibration/eye_in_hand/wrist_handeye.py --auto
-```
-
-최신 결과는 `python/calibration/eye_in_hand/result/result.json`입니다. 손목 플랜지 기준 컬러 카메라 좌표 변환이 저장됩니다.
-
-### 적재함 고정 D435i · Eye-to-Hand
-
-ChArUco 보정판을 로봇 플랜지 또는 그리퍼에 단단히 고정하고 적재함 카메라에서 보이도록 합니다.
-
-터미널 2에서 적재함 카메라를 실행합니다.
-
-```bash
-ros2 launch realsense2_camera rs_launch.py camera_name:=loading_box serial_no:=_263622079687 enable_depth:=false rgb_camera.color_profile:=640x480x30
-```
-
-터미널 3에서 자동 보정을 실행합니다.
-
-```bash
-python3 python/calibration/loading_box/loading_box_handeye.py --auto
-```
-
-최신 결과는 `python/calibration/loading_box/result/result.json`입니다. 로봇 베이스 기준 컬러 카메라 좌표 변환이 저장됩니다.
-
-### 캘리브레이션 창 조작
-
-- **자동** — 영상 창을 클릭하고 보정판 검출 상태와 주변 여유 공간을 확인한 뒤 소문자 `a`를 누릅니다. 이때부터 실제 로봇이 움직입니다. 유효 샘플 24개를 저장하면 자동 계산합니다. 터미널에 `Result saved`가 표시되면 이번 실행의 결과가 저장된 것입니다. `Collection incomplete`는 샘플 부족으로 종료했다는 뜻입니다.
-- **수동** — 위의 파이썬 명령에서 `--auto`를 빼고 실행합니다. 서로 다른 자세에서 로봇이 정지한 뒤 영상 창에서 스페이스바로 한 샘플씩 저장합니다. 12개 이상 모았을 때 소문자 `c`로 계산합니다.
-- **종료** — 영상 창에서 소문자 `q`를 누릅니다. 각 실행의 샘플은 시작 시 터미널에 출력된 실행별 폴더의 `samples.jsonl`에 기록됩니다.
-
-### 기존 자세로 다시 촬영하기
-
-자동 보정 명령의 `--auto` 대신 `--replay`와 **같은 카메라로 저장한** 샘플 파일의 실제 경로를 지정합니다. 아래의 `/path/to/...`를 교체하세요. 영상 창에서 소문자 `a`를 누르면 저장된 관절 자세를 따라 실제 로봇이 움직이며 새 영상을 촬영합니다.
-
-```bash
-# 손목
-python3 python/calibration/eye_in_hand/wrist_handeye.py --replay /path/to/wrist_run/samples.jsonl
-
-# 적재함
-python3 python/calibration/loading_box/loading_box_handeye.py --replay /path/to/loading_box_run/samples.jsonl
-```
-
-적재함 **재생 모드**는 MoveIt에 등록된 작업 공간과 공구 형상을 확인합니다. 등록할 때는 `scene_bounds.json`의 빈 값을 실측한 최소·최대 XYZ(mm)로 채운 다음, 터미널 1이 실행 중일 때 아래 명령을 사용합니다. 하부 프로파일과 기둥은 `base_link`, 공구 외곽은 `fairino_flange` 기준입니다.
-
-```bash
-python3 python/calibration/loading_box/register_scene.py python/calibration/loading_box/scene_bounds.json
-```
-
-## 4. D435i 최대 3대의 컬러 영상을 한 창에 보기
-
-```bash
-source /opt/ros/humble/setup.bash
-python3 python/camera_live/dual_d435i_view.py
-```
-
-손목 `332322073999`, 물체 작업대 `263622079700`, 적재함 `263622079687` 순서로 실행 시 연결된 카메라만 왼쪽부터 표시합니다. 카메라를 추가 연결하면 뷰어를 다시 실행하세요.
-
-실행 중인 ROS 드라이버의 컬러 영상을 우선 사용합니다. 나머지 카메라는 `rs-enumerate-devices`로 확인하고 USB로 직접 엽니다. 영상 창에서 `q` 또는 `Esc`를 누르면 종료합니다.
-
-## 5. 직접 실행할 필요가 없는 파이썬 파일
-
-| 파일 | 사용하는 곳 |
+| 3D 창 키 | 표시 내용 |
 | --- | --- |
-| `python/calibration/eye_in_hand/handeye_motion.py` | 두 보정 프로그램이 자동 자세 생성과 MoveIt 이동에 사용합니다. |
-| `python/calibration/loading_box/profile_scene.py` | 적재함 재생 모드가 장애물·공구 등록 상태와 자세 유효성을 확인할 때 사용합니다. |
+| `1` | 촬영 시점별 색상 |
+| `2` | RGB 점군 |
+| `3` | 표면 메시 |
+| `4` | 파지 후보가 생성된 경우 파지점 표시 |
+| `Q` | 창 닫기 |
 
-## 전체 물체 순차 파지
+창 없이 계산만 하려면 `python3 python/grasp/reconstruction.py --no-view`를 사용합니다. 촬영이 누락된 경우 부분 재구성만 확인할 수 있으므로 다시 스캔하세요.
 
-기본 ROS 환경 설정 후 로봇 드라이버와 작업대 카메라를 켭니다. 최신 스캔의 모든 물체에 파지 후보가 있어야 합니다. 한 번 실행할 때마다 점수순으로 각 ID를 한 번 처리합니다. 이전 실행의 완료 기록은 이어받지 않습니다.
+### 3. 파지 미리보기
+
+아래에서 원하는 명령 하나를 선택합니다. `--id 2`의 숫자는 **이번 스캔의 물체 번호**로 바꾸세요.
 
 ```bash
-# 저장된 좌표와 작업 순서 확인
+# 저장된 좌표와 순서만 확인
 python3 python/grasp/pick_one.py --all --offline
 
-# RViz 경로 미리보기
+# RViz에서 전체 경로 확인
 python3 python/grasp/pick_one.py --all
+
+# RViz에서 2번 물체만 확인
+python3 python/grasp/pick_one.py --id 2
 ```
 
-정면이 아닌 자세에서 미리보기는 저장된 정면 자세를 가정하며 현재 작업대 검증은 생략합니다. 실물 실행은 스캔 정면 자세와 AG95 완전 열림이 필요합니다. 케이블과 주변 간섭, 비상정지 수단을 확인합니다. RViz에는 팔 경로가 표시되며 물체와 케이블의 충돌까지 검증되지는 않습니다.
+`--all`과 `--id`를 모두 생략하면 최고 점수 물체 하나를 선택합니다. `--all`은 누운 육각기둥에 ±30° 경사 파지를 먼저 시도합니다. 경사 후보가 없거나 경로 계획에 실패하면 같은 물체의 복원 파지점을 검사합니다. 다른 물체는 처음부터 복원 파지점을 사용합니다. `--offline`은 저장된 일반 파지 좌표만 표시합니다. 단일 `--id`는 기본적으로 일반 파지이며 경사 우선은 5절을 참고하세요.
+
+### 4. 파지 실물 실행
+
+**전체 물체를 점수순으로 한 번씩 처리**
 
 ```bash
 python3 python/grasp/pick_one.py --all --execute
 ```
 
-A를 한 번 누르면 전체 순서가 시작됩니다. Enter는 시작 전 취소입니다. 물체마다 작업대 영상을 확인하고 파지, 50 mm 상승, 2초 유지, 제자리 놓기, 수직 후퇴, 정면 복귀를 수행합니다. 오류 시 다음 물체로 진행하지 않으며 자동으로 놓거나 복귀하지 않습니다. `--all` 없이 실행하면 한 개만 처리합니다. 기본 실행과 `--id` 지정 모두 수직 후퇴 후 스캔 정면 자세로 돌아옵니다. `--execute`를 생략하면 복귀까지 미리보기만 수행합니다.
+**특정 물체 하나만 처리**
+
+```bash
+python3 python/grasp/pick_one.py --id 2 --execute
+```
+
+경로를 확인하고 **터미널에서 `A` 입력 후 Enter**로 실행합니다. Enter만 누르면 취소합니다. 각 물체를 잡아 50 mm 들어 올리고 제자리에 내려놓은 뒤 그리퍼를 열고 접근 방향을 따라 후퇴해 정면으로 복귀합니다. 매 물체 시작 전에 작업대 깊이 영상을 다시 검사합니다.
+
+`--all`과 `--id N --tilt-execute`에서 수직 파지 경로를 계획할 수 없거나 정면에서 열린 패드 영역을 확인하지 못하면 같은 물체의 다음 후보를 찾습니다. 저장 파지점, 닫힘축 ±5° 회전, 패드 면을 따라 중심 ±2 mm 이동, 다른 접촉면 순으로 검사합니다. 각 후보는 양쪽 접촉과 바닥·주변 여유 검사를 통과해야 합니다.
+
+처음 승인한 경로가 바뀌면 정면에서 멈춘 채 RViz에 새 경로를 표시합니다. 변경된 경로를 확인한 후 다시 `A`와 Enter로 승인하세요. Enter만 누르면 취소합니다. 승인 후 깊이를 다시 확인합니다. 동기화 실패가 계속되거나 작업 장면이 바뀌면 중단합니다. 이동을 시작한 물체는 자동으로 다시 잡지 않습니다.
+
+### 5. 누운 육각기둥 한 개 자동 선택 · 경사 우선, 복원 파지점 대체
+
+일반 파지와 육각기둥 파지의 저장 점군 충돌 검사는 복원 창의 `2`번 RGB 화면과 같은 `object_XX_shape.ply`를 사용합니다. `4`번 화면은 표시용으로 점을 더 줄입니다. 정제 파일이 없으면 `python3 python/grasp/reconstruction.py --no-view`로 다시 복원하세요. 실물 실행 전에는 최신 작업대 영상으로 별도 검증합니다.
+
+아래 명령은 ±30° 경사 파지를 우선 검토합니다. 경사 후보가 없거나 양쪽 손목 방향 모두 경로를 계획할 수 없으면 같은 스캔의 `grasp_points.json`에서 해당 물체의 손끝 좌표, 닫힘축, 폭을 그대로 사용해 일반 수직 파지를 검토합니다. 육각기둥 판정이나 저장 파지점이 없으면 중단합니다. 수직 파지 후보도 모두 검사에 실패하면 움직이지 않습니다.
+
+```bash
+# 최신 스캔의 육각기둥 후보와 패드 접촉 예상 이미지 확인
+python3 python/grasp/hex_tilt_preview.py
+
+# 후보 중 2번의 접근과 복귀 경로 확인
+python3 python/grasp/pick_one.py --id 2 --tilt-preview
+```
+
+**실물 실행**에서는 경로를 다시 계획합니다. 터미널에 표시된 파지 방식(±30° 경사 또는 복원 파지점), 예상 폭과 RViz 경로를 다시 확인한 후 `A`와 Enter를 누릅니다. 실물 이동 전 수직 파지 후보 변경 시 4절의 재승인 절차가 적용됩니다.
+
+```bash
+python3 python/grasp/pick_one.py --id 2 --tilt-execute
+```
+
+## 작업 영역과 정면 등록
+
+기존 설정이 유효하면 매번 등록할 필요가 없습니다. 터미널 3의 환경 설정을 사용합니다.
+
+**흰 테이프 안쪽 작업 영역 등록 또는 확인**
+
+```bash
+python3 python/grasp/main.py
+```
+
+기존 영역이 있으면 자동으로 불러옵니다. 새로 등록할 때는 매트를 비우고 기존 영역이 있으면 `R`을 누릅니다. 흰 테이프 안쪽 모서리 네 곳을 둘레 순서로 클릭하고 `S`를 누릅니다. 우클릭하면 마지막 점을 취소합니다. 빈 매트 15장 등록이 끝나면 물체를 올립니다. `1`은 RGB, `2`는 물체 ID, `Q`는 종료입니다.
+
+**스캔 정면 기준 변경**
+
+```bash
+python3 python/grasp/scanning.py --record-front
+```
+
+현재 정지 자세를 새 정면으로 덮어씁니다. **이 명령은 로봇을 정면으로 이동시키지 않습니다.** 설정은 `python/grasp/config/workspace.json`과 `python/grasp/config/scan_poses.json`에 각각 저장됩니다.
+
+## 문제가 생겼을 때
+
+| 증상 | 확인할 내용 |
+| --- | --- |
+| 영상이 없거나 깊이 수집 지연 | 터미널 2의 수신 결과를 확인하고 아래 명령으로 정렬 깊이가 계속 들어오는지 확인합니다. |
+| 저장한 정면 자세에서 시작하라는 메시지 | 실제 자세를 확인합니다. 임의의 자세에서 `--record-front`로 기준을 바꾸지 마세요. |
+| 물체 수·표면·중심 불일치 | 가림이나 물체 이동을 확인하고 다시 스캔한 후 재구성합니다. 물체 번호를 다시 확인하세요. |
+| 파지 도중 중단 | 자동 해제나 자동 복귀를 기대하지 마세요. 물체가 잡혀 있는지와 팔의 위치를 먼저 확인하세요. `--all`을 다시 실행하면 처음부터 처리할 수 있습니다. |
+
+각 수신 확인 명령은 `Ctrl+C`로 종료합니다.
+
+```bash
+ros2 node list
+ros2 topic hz /camera/worktable/aligned_depth_to_color/image_raw
+ros2 topic hz /camera/wrist/aligned_depth_to_color/image_raw
+```
+
+ROS 드라이버를 끄고 카메라 컬러 영상만 한 창에서 확인할 때는 `python3 python/camera_live/d435i_view.py`를 사용합니다.

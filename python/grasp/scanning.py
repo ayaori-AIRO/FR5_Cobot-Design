@@ -1,5 +1,6 @@
 """FR5 multi-view capture. P previews, A executes only after a successful preview."""
 import argparse
+from collections import deque
 import json
 from pathlib import Path
 import sys
@@ -157,10 +158,12 @@ def preview(motion, client, publisher, poses, start, minimum_z):
     return targets
 
 
-def capture(camera, feedback, after, expected):
+def capture(camera, feedback, after, expected, stop):
     deadline = time.monotonic()+6
     reason = "RGB 또는 정렬 깊이 수신 실패"
     while time.monotonic() < deadline:
+        if stop.is_set():
+            raise ValueError("중단 요청")
         pair = camera.read()
         if pair is None or camera.stamp_ns < after:
             time.sleep(.02)
@@ -190,7 +193,8 @@ def save_view(folder, name, camera, sample, transform):
     if not o3d.io.write_point_cloud(str(folder / f"{name}.ply"), cloud):
         raise OSError(f"{name} PLY 저장 실패")
     np.savez_compressed(folder / f"{name}.npz", bgr=image, depth_m=depth,
-                        stamp_ns=camera.stamp_ns, base_T_optical=transform, base_T_flange=flange,
+                        stamp_ns=camera.stamp_ns, depth_frames=DEPTH_FRAMES if name == "worktable" else 1,
+                        base_T_optical=transform, base_T_flange=flange,
                         joints_rad=joints, k=camera.info.k, d=camera.info.d)
     print(f"{name} 저장 완료", flush=True)
 
@@ -207,24 +211,44 @@ def clearance(fixed, depth, config):
 
 def capture_worktable(camera, motion, after, target, config, minimum_z):
     """Use the same depth estimator as live validation, only at the fixed view."""
-    image, depth, _, _ = capture(camera, motion.feedback, after, target)
-    frames = [depth]
+    image, depth, _, _ = capture(camera, motion.feedback, after, target, motion.stop)
     first = stamp = camera.stamp_ns
-    deadline = time.monotonic()+3
-    while len(frames) < DEPTH_FRAMES:
+    samples = deque([(stamp, depth)])
+    deadline = time.monotonic()+10
+    clock = motion.node.get_clock()
+    expired = 0
+    print(f"작업대 깊이 수집 중 | 2초 이내 {DEPTH_FRAMES}장", flush=True)
+    while len(samples) < DEPTH_FRAMES:
         if motion.stop.is_set():
             raise ValueError("중단 요청")
         if time.monotonic() >= deadline:
-            raise ValueError(f"작업대 깊이 수집 시간 초과 {len(frames)}/{DEPTH_FRAMES}")
+            cutoff = clock.now().nanoseconds-2_000_000_000
+            recent = sum(t >= cutoff for t, _ in samples)
+            expired += len(samples)-recent
+            raise ValueError(f"작업대 깊이 수집 시간 초과 | 최근 2초 {recent}/{DEPTH_FRAMES}장, "
+                             f"만료 {expired}장. 작업대 RGB와 정렬 깊이 수신을 확인하세요.")
         pair = camera.read()
         if pair is None or camera.stamp_ns <= stamp:
             time.sleep(.005)
             continue
         stamp = camera.stamp_ns
-        if stamp-first > 2_000_000_000:
-            raise ValueError("작업대 깊이 수집 지연")
+        age = clock.now().nanoseconds-stamp
+        if age < -500_000_000:
+            raise ValueError("작업대 영상 시간 불일치")
         image, depth = pair
-        frames.append(depth)
+        if age >= 500_000_000 or np.count_nonzero(depth) < depth.size*.1:
+            continue
+        while samples and stamp-samples[0][0] > 2_000_000_000:
+            samples.popleft()
+            expired += 1
+            if expired == 1:
+                print("작업대 깊이 수신 지연 | 정지 상태에서 최신 영상 수집 중", flush=True)
+        samples.append((stamp, depth))
+    if samples[0][0] != first:
+        _, initial = motion.feedback.at_rest(samples[0][0])
+        if not np.allclose(initial, target, atol=.01, rtol=0):
+            raise ValueError("작업대 촬영 중 자세 변경")
+    frames = [sample for _, sample in samples]
     flange, joints = motion.feedback.at_rest(stamp)
     if not np.allclose(joints, target, atol=.01, rtol=0):
         raise ValueError("작업대 촬영 중 자세 변경")
@@ -259,7 +283,8 @@ def scan(motion, fixed, wrist, plans, config, minimum_z):
             save_view(folder, "worktable", fixed, fixed_frame, fixed.transform)
         if name.startswith("via"):
             continue
-        sample = capture(wrist, motion.feedback, after, target)
+        after = motion.node.get_clock().now().nanoseconds
+        sample = capture(wrist, motion.feedback, after, target, motion.stop)
         save_view(folder, name, wrist, sample, sample[2] @ wrist_transform())
 
 
@@ -267,7 +292,7 @@ def run(node, feedback):
     motion = Replay(node, feedback)
     client = node.create_client(GetPositionIK, "/compute_ik")
     pub = node.create_publisher(DisplayTrajectory, "/display_planned_path", 1)
-    fixed = Camera(node)
+    fixed = Camera(node, queue_size=DEPTH_FRAMES)
     wrist = Camera(node, "wrist")
     worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
     worker.start()
@@ -309,7 +334,7 @@ def run(node, feedback):
                 try:
                     if not np.allclose(motion.measured(), start, atol=.005, rtol=0):
                         raise ValueError("저장한 정면 자세에서 시작하세요.")
-                    fixed_frame = fixed.read()
+                    fixed_frame = fixed.read(latest=True)
                     if fixed_frame is None or abs(node.get_clock().now().nanoseconds-fixed.stamp_ns) > 500_000_000:
                         raise ValueError("최신 작업대 깊이 영상이 필요합니다.")
                     minimum_z = clearance(fixed, fixed_frame[1], config) + .005
