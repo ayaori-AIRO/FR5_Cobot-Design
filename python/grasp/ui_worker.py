@@ -32,6 +32,7 @@ class Control:
     def confirm(self, prompt):
         self.approved.clear()
         self.token = secrets.token_hex(16)
+        event('motion_detail', prompt)
         event('confirm', self.token)
         while not self.stop.is_set():
             if self.approved.wait(.1):
@@ -218,6 +219,8 @@ def review_copy(folder, output):
     with tempfile.TemporaryDirectory() as temp:
         for filename in ['workspace.json', *(name+'.npz' for name in rec.VIEWS)]:
             shutil.copyfile(folder/filename, Path(temp)/filename)
+        if (folder/'labels.json').is_file():
+            shutil.copyfile(folder/'labels.json', Path(temp)/'labels.json')
         from label_retry import POSES, view_names
         for name in (view for side in POSES for view in view_names(side)):
             extra = folder/f'{name}.npz'
@@ -235,8 +238,14 @@ def main(action, output, source):
     Thread(target=control.listen, daemon=True).start()
     if action == 'execute':
         import pick_one
-        pick_one.main(['--all', '--execute'], expected_folder=Path(source),
-                      confirm=control.confirm, stop=control.stop)
+        try:
+            pick_one.main(['--all', '--execute'], expected_folder=Path(source),
+                          confirm=control.confirm, stop=control.stop)
+        finally:
+            path = Path(source)/'labels.json'
+            if output and path.is_file():
+                shutil.copyfile(path, output/'labels.json')
+                event('labels', 'labels.json')
     elif action == 'home':
         return_home(control)
     elif action == 'scan':

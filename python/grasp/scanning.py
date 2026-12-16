@@ -180,8 +180,15 @@ def check_height(motion, fk, path, minimum_z):
         last = joints
 
 
+TRAVEL_SCALING = .12
+TRAVEL_ACCELERATION = .20
+
+
 def scan_request(start, goal, *, slow=False):
-    return plan_request(start, goal, scaling=.05 if slow else .10)
+    request = plan_request(start, goal, scaling=.05 if slow else TRAVEL_SCALING)
+    if not slow:
+        request.motion_plan_request.max_acceleration_scaling_factor = TRAVEL_ACCELERATION
+    return request
 
 
 def preview(motion, client, publisher, poses, start, minimum_z, label_scene, *, slow=False):
@@ -194,18 +201,26 @@ def preview(motion, client, publisher, poses, start, minimum_z, label_scene, *, 
     display.trajectory_start.joint_state.name = JOINTS
     display.trajectory_start.joint_state.position = start.tolist()
     targets = {"front": (start, None)}
+    from label_retry import preview_route
     previous = start
-    travel_seconds = 0.
-    for name in ("right", "via_front", "left", "top", "return_front"):
+    routes = {}
+    via = {'top': 'label_right', 'return_front': 'label_left'}
+    for name in ('right', 'top', 'left', 'return_front'):
         print(f"{name} 계획 중", flush=True)
-        if name in ("via_front", "return_front"):
-            goal = start
-        else:
-            goal = inverse_kinematics(motion, client, previous, poses[name] @ np.linalg.inv(wrist_transform()))
+        goal = start if name == 'return_front' else inverse_kinematics(
+            motion, client, previous, poses[name] @ np.linalg.inv(wrist_transform()))
+        if name in via:
+            label = via[name]
+            target, incoming, outgoing = preview_route(motion, client, label, previous, goal, label_scene, slow=slow)
+            for key, q, legs in ((label, target, incoming), (name, goal, outgoing)):
+                routes[key] = legs
+                targets[key] = (q, None)
+                display.trajectory.extend(tr for _, _, tr in legs)
+            previous = goal
+            continue
         request = scan_request(previous, goal, slow=slow)
-        if name == "return_front":
-            for joint in request.motion_plan_request.goal_constraints[0].joint_constraints:
-                joint.tolerance_above = joint.tolerance_below = .0002
+        for joint in request.motion_plan_request.goal_constraints[0].joint_constraints:
+            joint.tolerance_above = joint.tolerance_below = .0002
         reply = motion.wait(motion.plan.call_async(request), 10.).motion_plan_response
         if reply.error_code.val != 1:
             raise ValueError(f"{name} 경로 계획 실패 {reply.error_code.val}")
@@ -218,17 +233,16 @@ def preview(motion, client, publisher, poses, start, minimum_z, label_scene, *, 
         if not np.allclose(path[-1], goal, atol=.005, rtol=0):
             raise ValueError("촬영 자세와 계획 종점이 다릅니다.")
         check_height(motion, fk, path, minimum_z)
-        duration = jt.points[-1].time_from_start
-        travel_seconds += duration.sec + duration.nanosec*1e-9
         display.trajectory.append(reply.trajectory)
         targets[name] = (goal, reply.trajectory)
         previous = goal
     motion.node.destroy_client(fk)
-    from label_retry import preview_routes
-    routes = preview_routes(motion, display, start, label_scene, client)
+    durations = [tr.joint_trajectory.points[-1].time_from_start for tr in display.trajectory]
+    travel_seconds = sum(d.sec + d.nanosec*1e-9 for d in durations)
     publisher.publish(display)
-    print(f"스캔 관절 속도·가속도 배율 {request.motion_plan_request.max_velocity_scaling_factor:.0%}"
-          f" | 추가 촬영 제외 기본 이동 시간 {travel_seconds:.1f}초 (촬영·대기 제외)", flush=True)
+    print(f"스캔 관절 속도 {request.motion_plan_request.max_velocity_scaling_factor:.0%} "
+          f"가속도 {request.motion_plan_request.max_acceleration_scaling_factor:.0%}"
+          f" (라벨 구간 포함) | 전체 이동 시간 {travel_seconds:.1f}초 (촬영·대기 제외)", flush=True)
     return targets, routes
 
 
@@ -405,7 +419,9 @@ def verify_return(motion, front, realign):
         return
 
 
-def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None):
+def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes=None, ready=None):
+    from label_retry import POSES, follow, visit, recheck_routes
+    routes = routes or {}
     started = time.monotonic()
     results = HERE / "result"
     results.mkdir(exist_ok=True)
@@ -417,20 +433,33 @@ def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None):
         if motion.stop.is_set():
             raise ValueError("중단 요청")
         try:
-            if trajectory is not None:
+            if name in routes:
+                print(f'{name} 이동 준비', flush=True)
+                follow(motion, routes[name], ready)
+                if name in POSES:
+                    visit(folder, name, motion, wrist, target, ready)
+                    continue
+            elif trajectory is not None:
                 print(f"{name} 이동 준비", flush=True)
                 motion.execute_checked(trajectory)
             time.sleep(.4)
             if name == "return_front":
                 print("촬영 완료 | 정면 도착 확인 중", flush=True)
                 verify_return(motion, captured_front, realign)
-        except (ValueError, TimeoutError, RuntimeError) as exc:
+        except (ValueError, TimeoutError, RuntimeError, OSError) as exc:
+            if name in routes:
+                message = f'{name} 라벨 연결 구간 중단 | {exc}'
+                print(message, flush=True)
+                try:
+                    (folder/'label_error.txt').write_text(message)
+                except OSError:
+                    pass
             if name != "return_front" or motion.stop.is_set():
                 raise
             # The timeout may be before dispatch or after arrival. Never resend.
             raise ReturnUnverified(folder, exc) from exc
         if name == "return_front":
-            print(f"기본 5개 시점 저장 및 정면 복귀 완료. 기본 촬영 {time.monotonic()-started:.1f}초", flush=True)
+            print(f"스캔 및 정면 복귀 완료. 전체 촬영 {time.monotonic()-started:.1f}초", flush=True)
             return folder
         after = motion.node.get_clock().now().nanoseconds
         if name == "front":
@@ -438,8 +467,8 @@ def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None):
             fixed_frame = capture_worktable(fixed, motion, after, target, config, minimum_z, colors=colors)
             save_view(folder, "worktable", fixed, fixed_frame, fixed.transform, colors=colors)
             del colors
-        if name.startswith("via"):
-            continue
+            if routes:
+                recheck_routes(folder, config, routes, motion.stop)
         after = motion.node.get_clock().now().nanoseconds
         sample = capture(wrist, motion.feedback, after, target, motion.stop)
         if name == "front":
@@ -516,21 +545,8 @@ def run(node, feedback, *, slow=False, control=None):
                 ready(current)
                 motion.execute_checked(trajectory)
 
-            from label_retry import revisit
-            folder = scan(motion, fixed, wrist, path, config, minimum, realign=realign)
-            try:
-                revisit(folder, config, motion, wrist, routes, ready, realign)
-            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-                if motion.stop.is_set():
-                    raise
-                message = f'라벨 재촬영 중단 | {exc}'
-                print(message, flush=True)
-                try:
-                    (folder/'label_error.txt').write_text(message)
-                except OSError:
-                    pass
-                raise ReturnUnverified(folder, message) from exc
-            return folder
+            return scan(motion, fixed, wrist, path, config, minimum, realign=realign,
+                        routes=routes, ready=ready)
 
         if control is not None:
             plans = prepare()
@@ -553,7 +569,7 @@ def run(node, feedback, *, slow=False, control=None):
                 plans = None
                 try:
                     plans = prepare()
-                    print("라벨 미확인 시 좌우 추가 왕복을 포함합니다. RViz 확인 후 A로 이동합니다. 복귀 오차가 크면 저속 미세 조정 1회 포함.", flush=True)
+                    print("정면 → 우측 → 오른쪽 라벨 → 상단 → 좌측 → 왼쪽 라벨 → 정면 복귀. RViz 확인 후 A로 이동합니다. 복귀 오차가 크면 저속 미세 조정 1회 포함.", flush=True)
                 except (ValueError, TimeoutError) as error:
                     print(error, flush=True)
             elif key in (ord("a"), ord("A")) and plans:
@@ -570,7 +586,7 @@ def run(node, feedback, *, slow=False, control=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record-front", action="store_true", help="현재 정지 자세를 새 정면 기준으로 저장")
-    parser.add_argument("--slow", action="store_true", help="기존 스캔 관절 속도·가속도 배율 5%% 사용 (기본 10%%)")
+    parser.add_argument("--slow", action="store_true", help="기존 스캔 관절 속도·가속도 배율 5%% 사용 (기본 속도 12%%, 가속도 20%%)")
     args = parser.parse_args()
     rclpy.init()
     node = rclpy.create_node("worktable_scan")

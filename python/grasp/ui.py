@@ -426,6 +426,7 @@ class Console(QMainWindow):
         if self.task or (task in ACTIONS and self.review_only) or (task == 'execute' and not self.ready):
             return
         self.task = task
+        self.motion_detail = ''
         self.last_live.clear()
         self.error = ''
         self.warning = ''
@@ -476,7 +477,9 @@ class Console(QMainWindow):
                     self.report(line)
                 continue
             kind, value = json.loads(line[5:])
-            if kind == 'confirm':
+            if kind == 'motion_detail':
+                self.motion_detail = value
+            elif kind == 'confirm':
                 self.confirm(value)
             elif kind == 'stage':
                 self.rendering = True
@@ -516,8 +519,10 @@ class Console(QMainWindow):
             return
         details = ('스캔 당시 물체 배치가 그대로인지 확인하세요. 실시간 배치 재검사는 꺼져 있습니다.'
                    if self.task == 'execute' else '그리퍼가 비어 있고 완전히 열려 있는지 확인하세요.')
+        if self.task == 'execute' and '바닥면' in self.motion_detail:
+            details += '\n' + self.motion_detail.split('|')[0] + '\n물체를 들어 돌리는 동안 미끄러짐과 낙하 위험을 확인하세요.'
         if self.task == 'scan':
-            details += '\n미확인 라벨이 있으면 해당 방향으로 추가 왕복합니다(오른쪽·왼쪽 각 1회).\n직행이 어려우면 30·60 mm 위를 경유하거나 그 높이에서 촬영합니다.\n복귀 오차가 크면 촬영 정면으로 저속 미세 조정을 한 번 수행합니다.'
+            details += '\n정면 → 우측 → 오른쪽 라벨 → 상단 → 좌측 → 왼쪽 라벨 → 정면 복귀\n직행이 어려우면 30·60 mm 위를 경유하거나 그 높이에서 촬영합니다.\n복귀 오차가 크면 촬영 정면으로 저속 미세 조정을 한 번 수행합니다.'
         box = QMessageBox(QMessageBox.Warning, ACTIONS[self.task]+' · 실물 동작',
                           details+'\nRViz 경로와 주변 사람·장애물·케이블, 비상정지 조작 가능 여부를 확인하세요.')
         yes = box.addButton('확인 후 실물 동작', QMessageBox.AcceptRole)
@@ -571,6 +576,9 @@ class Console(QMainWindow):
         else:
             if task == 'execute':
                 self.stage(0)
+                if any('bottom_frames' in row for row in self.panel.rows):
+                    self.tabs.setCurrentIndex(1)
+                    self.sub.setCurrentIndex(5)
             self.report(ACTIONS[task]+' 완료')
         self.task = None
         self.controls()

@@ -38,7 +38,8 @@ class TiltExecutionTest(unittest.TestCase):
         self.events.append(i)
         self.motion.feedback.at_rest.return_value = self.legs[i][1].copy(), np.zeros(6)
 
-    def simulate(self, answer='A', missed=False, dropped=False, blocked=False, return_front=True):
+    def simulate(self, answer='A', missed=False, dropped=False, blocked=False, return_front=True,
+                 inspection=None):
         def send(text):
             if text.startswith('MoveGripper'):
                 self.pos = 100 if ',100,' in text else (0 if missed else 73)
@@ -57,7 +58,15 @@ class TiltExecutionTest(unittest.TestCase):
 
         with patch('builtins.input', return_value=answer), patch('time.sleep'),                 patch('time.monotonic', side_effect=np.arange(0, 100, .2)):
             execute_cycle(self.motion, send, self.legs if return_front else self.legs[:5],
-                          69.2, np.zeros(6), self.front, check, return_front=return_front)
+                          69.2, np.zeros(6), self.front, check, return_front=return_front, inspection=inspection)
+
+    def test_bottom_after_lift_before_placement(self):
+        def photograph(pose, guard):
+            guard()
+            self.assertEqual(self.pos, 73)
+            self.events.append('camera')
+        self.simulate(inspection=([self.legs[2]]*6, photograph))
+        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 'camera', 2, 2, 2, 3, 100, 4, 5])
 
     def test_complete(self):
         self.simulate()
@@ -208,6 +217,32 @@ class TiltExecutionTest(unittest.TestCase):
         self.motion.execute_checked.assert_not_called()
 
 
+class HandlingSpeedTest(unittest.TestCase):
+    def test_handling_limits_for_empty_and_loaded_gripper(self):
+        from pick_one import plan_leg
+        for jaw, distance, bottom, expected in (
+            (0., .10, False, 1.), (.32, .05, False, .5), (.32, 0., False, .063/.315),
+            (.32, .15, True, 1.), (.32, 0., True, .063/.504),
+        ):
+            with self.subTest(jaw=jaw, distance=distance, bottom=bottom):
+                motion, cart = Mock(), Mock()
+                reply = motion.wait.return_value
+                reply.error_code.val, reply.fraction = 1, 1.
+                jt = RobotTrajectory().joint_trajectory
+                reply.solution.joint_trajectory = jt
+                jt.joint_names = list(JOINTS)
+                jt.points = [JointTrajectoryPoint(positions=[x]*6) for x in (0., .063)]
+                jt.points[-1].time_from_start.nanosec = 100_000_000
+                with patch('pick_one.fk_pose', return_value=np.eye(4)):
+                    plan_leg(motion, cart, Mock(), np.zeros(6), np.eye(4), jaw, distance, bottom=bottom)
+                req = cart.call_async.call_args.args[0]
+                self.assertTrue(req.avoid_collisions)
+                self.assertEqual(req.max_velocity_scaling_factor, .16 if bottom else .10)
+                self.assertEqual(req.max_acceleration_scaling_factor, .20 if bottom else .12)
+                t = jt.points[-1].time_from_start
+                self.assertAlmostEqual(t.sec + t.nanosec*1e-9, expected)
+
+
 class LinkedPreviewTest(unittest.TestCase):
     def test_three_objects_share_endpoints_and_return_once(self):
         from tilt_execute import end_state
@@ -219,7 +254,9 @@ class LinkedPreviewTest(unittest.TestCase):
             result[:3, 3] = q[:3]
             return result
 
-        def leg(planner, cart, fk, joints, goal, jaw, distance):
+        transfers = []
+        def leg(planner, cart, fk, joints, goal, jaw, distance, *, transit):
+            transfers.append(transit)
             np.testing.assert_allclose(distance, np.linalg.norm(goal[:3, 3]-joints[:3]))
             end = np.r_[goal[:3, 3], np.zeros(3)]
             tr = RobotTrajectory()
@@ -249,6 +286,7 @@ class LinkedPreviewTest(unittest.TestCase):
                 entry = end_state(legs)
                 np.testing.assert_allclose(entry[1], above if i < 3 else pose(start))
         self.assertEqual(len(labels), 16)
+        self.assertEqual(transfers, [True, False, False, False, False] * 3 + [True])
         self.assertEqual(labels.count('다음 물체 상공 이동'), 2)
         self.assertEqual(labels.count('정면 복귀'), 1)
         self.assertEqual(labels[-1], '정면 복귀')

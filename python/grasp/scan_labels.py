@@ -153,6 +153,18 @@ def save_labels(folder, frames, clouds):
         reference = frames['worktable'][1]
         centers = np.asarray([reference[i].center for i in range(len(rows))])
         merge_views(folder, rows, centers, model)
+        prior = folder/'labels.json'
+        if prior.is_file():
+            try:
+                old = json.loads(prior.read_text()).get('objects', [])
+                for row, saved in zip(rows, old):
+                    if (row['code'] == 'unknown' and 'bottom_frames' in saved
+                            and row['id'] == saved['id']
+                            and np.linalg.norm(np.asarray(row['anchor'])-saved['anchor']) < .005):
+                        for key in ('code', 'hits', 'bottom_frames'):
+                            row[key] = saved[key]
+            except (ValueError, KeyError, TypeError):
+                print('이전 바닥면 검사 결과를 연결할 수 없습니다.')
         data = dict(objects=rows)
     except (OSError, RuntimeError, ValueError, cv2.error) as error:
         print('라벨 검사 실패 |', error)

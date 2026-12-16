@@ -222,12 +222,58 @@ def dual_estimate(samples, reference_boards):
     return transform(rotation.as_matrix(), estimates[:, :3, 3].mean(axis=0))
 
 
+def camera_transform(data, parent, child):
+    pose = np.asarray(data.get('parent_T_child'), dtype=float)
+    if ((data.get('parent'), data.get('child'), data.get('units')) != (parent, child, 'm')
+            or pose.shape != (4, 4) or not np.isfinite(pose).all()
+            or not np.allclose(pose[3], [0, 0, 0, 1])
+            or not np.allclose(pose[:3, :3].T @ pose[:3, :3], np.eye(3), atol=1e-5)
+            or np.linalg.det(pose[:3, :3]) < 0):
+        raise ValueError(f'Invalid calibration: {parent} -> {child}')
+    return pose
+
+
+def fixed_from_wrist(samples, fixed_boards, flange_camera, previous=None):
+    """Solve base_T_fixed from simultaneous views, keeping flange_T_wrist fixed."""
+    if len(samples) != 24 or len(fixed_boards) != len(samples):
+        raise ValueError('Need 24 synchronized board pairs')
+    base = np.stack([flange @ flange_camera @ camera_board for flange, camera_board in samples])
+    fixed = np.stack(fixed_boards)
+    estimates = base @ np.linalg.inv(fixed)
+    if not np.isfinite(estimates).all():
+        raise ValueError('Invalid board observation')
+    # Align at the physical board centre, avoiding translation bias from averaging
+    # rotations about the camera origin instead of the observed board.
+    center = np.array([7*.035/2, 5*.035/2, 0., 1.])
+    def fit(rows):
+        rotation = Rotation.from_matrix(estimates[rows, :3, :3]).mean().as_matrix()
+        xyz = (base[rows] @ center)[:, :3] - (fixed[rows] @ center)[:, :3] @ rotation.T
+        return transform(rotation, xyz.mean(axis=0))
+
+    trial = fit(slice(None, -1))
+    delta = np.linalg.inv(base[-1]) @ trial @ fixed[-1]
+    mm = 1000*np.linalg.norm(delta[:3, 3])
+    deg = np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude())
+    result = fit(slice(None))
+    def errors(pose):
+        diff = ((pose @ fixed @ center) - (base @ center))[:, :3]*1000
+        return dict(median_z_mm=float(np.median(diff[:, 2])),
+                    p95_xyz_mm=float(np.percentile(np.linalg.norm(diff, axis=1), 95)))
+    stats = {'candidate': errors(result)}
+    if previous is not None:
+        stats['previous'] = errors(previous)
+    return result, mm, deg, stats
+
+
 def main(*, fixed_camera=False, result_dir=None, camera=None):
     camera = camera or ("loading_box" if fixed_camera else "wrist")
     optical_frame = f"{camera}_color_optical_frame"
     color_topic = f"/camera/{camera}/color/"
     run_name = f"{camera}_handeye"
     description = f"Calibrate the fixed {camera} camera with a flange-mounted ChArUco board." if fixed_camera else __doc__
+    if fixed_camera and camera == 'loading_box':
+        description = ("Fixed loading box camera. For a stationary ChArUco board visible to both cameras "
+                       "use --auto --wrist-reference. Other modes require a flange-mounted board.")
     parser = argparse.ArgumentParser(description=description)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--auto', action='store_true',
@@ -236,24 +282,51 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
     if camera != "worktable":
         modes.add_argument('--replay', metavar='samples.jsonl',
                            help='Replay previously taught joint poses via MoveIt after pressing A')
-    parser.set_defaults(worktable_reference=False)
+    parser.set_defaults(worktable_reference=False, wrist_reference=False, resume=None)
+    if fixed_camera and camera == 'loading_box':
+        parser.add_argument('--resume', type=Path, metavar='RUN_DIR',
+                            help='Continue a partial --auto --wrist-reference run in a new folder')
+        parser.add_argument('--wrist-reference', action='store_true',
+                            help='Use --auto with a stationary board seen by wrist and loading_box')
     if not fixed_camera:
         parser.add_argument('--worktable-reference', action='store_true',
                             help='Use paired wrist and fixed worktable images during --auto')
     args = parser.parse_args()
-    dual = args.worktable_reference
+    resumed = []
+    if args.resume and not args.wrist_reference:
+        parser.error("--resume requires --auto --wrist-reference")
+    wrist_reference = args.wrist_reference
+    dual = args.worktable_reference or wrist_reference
     if dual:
+        reference_boards = []
+        second = 'loading_box' if wrist_reference else 'worktable'
+        second_title = 'Loading box' if wrist_reference else 'Worktable'
+        second_frame = f'{second}_color_optical_frame'
+    if wrist_reference:
+        if not args.auto:
+            parser.error("--wrist-reference requires --auto")
+        anchor_path = Path(__file__).resolve().parent/'result/result.json'
+        anchor = json.loads(anchor_path.read_text())
+        if args.resume:
+            from loading_resume import load_partial, check_board, resume_targets
+            try:
+                resumed = load_partial(args.resume, anchor_path, anchor)
+            except (KeyError, OSError, ValueError, TypeError) as error:
+                parser.error(f'이어 촬영 불가 | {error}')
+        flange_camera = camera_transform(anchor, 'fairino_flange', 'wrist_color_optical_frame')
+        old = result_dir/'result.json'
+        previous = camera_transform(json.loads(old.read_text()), 'base_link', second_frame) if old.exists() else None
+        # Keep the primary stream tied to flange feedback, as in worktable mode.
+        color_topic = '/camera/wrist/color/'
+        optical_frame = anchor['child']
+        run_name = 'loading_box_wrist_handeye'
+    elif args.worktable_reference:
         if not args.auto:
             parser.error("--worktable-reference requires --auto")
         path = Path(__file__).resolve().parent.parent / "worktable/result/result.json"
         anchor = json.loads(path.read_text())
-        base_camera = np.asarray(anchor['parent_T_child'], dtype=float)
-        if ((anchor['parent'], anchor['child'], anchor['units']) !=
-                ('base_link', 'worktable_color_optical_frame', 'm') or
-                base_camera.shape != (4, 4) or not np.isfinite(base_camera).all()):
-            parser.error("Invalid worktable camera calibration")
+        base_camera = camera_transform(anchor, 'base_link', second_frame)
         run_name = 'wrist_worktable_handeye'
-        reference_boards = []
 
     targets = []
     if args.auto or args.replay:
@@ -264,7 +337,7 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
         targets = load_targets(args.replay)
     rclpy.init()
     node = rclpy.create_node(run_name + "_capture")
-    feedback = FlangeFeedback(node.get_clock(), use_rpc=bool(args.auto or args.replay))
+    feedback = FlangeFeedback(node.get_clock(), use_rpc=bool(args.auto or args.replay), retry_slow_sample=wrist_reference)
     replay = None
     if args.auto or args.replay:
         replay = ProfileAwareReplay(node, feedback) if fixed_camera and args.replay else Replay(node, feedback)
@@ -286,10 +359,10 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                                  lambda msg, k=name: latest.update({k: msg}), qos_profile_sensor_data)
     if dual:
         ref_images = deque(maxlen=24)
-        node.create_subscription(Image, '/camera/worktable/color/image_raw',
+        node.create_subscription(Image, f'/camera/{second}/color/image_raw',
                                  ref_images.append, qos_profile_sensor_data)
-        node.create_subscription(CameraInfo, '/camera/worktable/color/camera_info',
-                                 lambda msg: latest.update(worktable_info=msg), qos_profile_sensor_data)
+        node.create_subscription(CameraInfo, f'/camera/{second}/color/camera_info',
+                                 lambda msg: latest.update(second_info=msg), qos_profile_sensor_data)
     worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
     worker.start()
     board = cv2.aruco.CharucoBoard((7, 5), .035, .025,
@@ -299,7 +372,14 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
         result_dir = Path(__file__).resolve().parent / "result"
     result_dir.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix=run_name + "_", dir=result_dir))
-    samples = []
+    if wrist_reference:
+        (folder/'wrist_reference.json').write_text(json.dumps(anchor, indent=2))
+    samples = [(np.array(r['base_T_wrist']), np.array(r['color_T_board'])) for r in resumed]
+    if resumed:
+        reference_boards.extend(np.array(r['loading_box_T_board']) for r in resumed)
+        (folder/'samples.jsonl').write_text(''.join(json.dumps(r)+'\n' for r in resumed))
+        print(f"기존 {len(samples)}/24개 로드 | 첫 정지 영상에서 보정판 위치 확인 예정")
+    started = False
     title = "Wrist D435i / FR5 flange - SPACE capture / C solve / Q quit"
     status = "A: start taught route / Q: stop" if replay else "Hold robot still before capture"
     if args.auto:
@@ -309,12 +389,18 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
         title = f"{camera.replace('_', ' ').capitalize()} D435i / " + ("A start / Q stop" if replay else "SPACE capture / C solve / Q quit")
     if fixed_camera and args.auto:
         status = "Check clearance: J5 +/-6 deg, J6 +/-7 deg; A start / Q stop"
-    require_full_board = args.auto and not fixed_camera
+    if wrist_reference:
+        title = "Wrist + Loading box / fixed board / A start / Q stop"
+        print("고정 보정판 | 손목 기준 적재함 보정 | J5 ±6°, J6 ±7° | A 시작, Q 중단", flush=True)
+    require_full_board = args.auto and (not fixed_camera or wrist_reference)
     board_ids = np.arange(len(board.getChessboardCorners()))
     print(folder, flush=True)
     next_notice = time.monotonic() + 3
     try:
         while rclpy.ok():
+            if wrist_reference and arrival_ns is not None and time.monotonic() >= deadline:
+                print(f"동기화 10초 초과 | {reason} | {len(samples)}/24개 보존 | 추가 이동 중단", flush=True)
+                break
             msg, info = latest.get('image_raw'), latest.get('camera_info')
             if dual:
                 pair = latest_image_pair(wrist_images, ref_images, node.get_clock().now().nanoseconds)
@@ -328,11 +414,12 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                     missing = [name for name in ('image_raw', 'camera_info') if (msg if name == 'image_raw' else info) is None]
                     print(f"카메라 입력 대기 중: {color_topic} " + ", ".join(missing), flush=True)
                     if node.count_publishers(color_topic + 'image_raw') == 0:
-                        serial = {"loading_box": "263622079687", "wrist": "332322073999"}.get(camera)
+                        primary = 'wrist' if wrist_reference else camera
+                        serial = {"loading_box": "263622079687", "wrist": "332322073999"}.get(primary)
                         if serial is None:
                             print("물건 작업대 D435i의 RealSense 시리얼을 WORKTABLE_SERIAL에 지정하세요.", flush=True)
                             serial = "${WORKTABLE_SERIAL:?}"
-                        print(f"ros2 launch realsense2_camera rs_launch.py camera_name:={camera} "
+                        print(f"ros2 launch realsense2_camera rs_launch.py camera_name:={primary} "
                               f"serial_no:=_{serial} enable_depth:=false "
                               "rgb_camera.color_profile:=640x480x30", flush=True)
                     next_notice = time.monotonic() + 30
@@ -345,20 +432,20 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
             if dual:
                 if msg.header.frame_id != optical_frame or info.header.frame_id != optical_frame:
                     raise ValueError("Unexpected wrist optical frame")
-                ref_info = latest.get('worktable_info')
+                ref_info = latest.get('second_info')
                 ref_pose = None
                 ref_count = 0
                 ref_stamp = None
                 if ref_info is None or ref_msg is None:
                     ref_frame = np.zeros_like(frame)
-                    ref_label = "Worktable: waiting for camera"
+                    ref_label = f"{second_title}: waiting for camera"
                 else:
                     ref_stamp = Time.from_msg(ref_msg.header.stamp).nanoseconds
-                    if ref_msg.header.frame_id != anchor['child'] or ref_info.header.frame_id != anchor['child']:
-                        raise ValueError("Unexpected worktable optical frame")
+                    if ref_msg.header.frame_id != second_frame or ref_info.header.frame_id != second_frame:
+                        raise ValueError(f"Expected {second_frame} for both image and camera info")
                     ref_frame, ref_count, ref_full, ref_pose, ref_rms = detect_board(
                         ref_msg, ref_info, board, detector, board_ids)
-                    ref_label = f"Worktable: corners {ref_count}/24"
+                    ref_label = f"{second_title}: corners {ref_count}/24"
                     if pair is None:
                         ref_label += "  Waiting for synced pair"
                         ref_pose = None
@@ -384,21 +471,25 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                 break
             skip_pose = False
             if replay:
-                if key == ord('a') and moving is None and arrival_ns is None and not samples:
+                if key == ord('a') and moving is None and arrival_ns is None and not started:
                     if (dual and not capture_ready) or pose is None or abs((node.get_clock().now() - Time.from_msg(msg.header.stamp)).nanoseconds) > 1e9:
                         status = "Fresh visible board required to start"
                         continue
                     if args.auto:
                         try:
                             center = replay.measured()
-                            targets = automatic_targets(center)
-                            if fixed_camera:
+                            if resumed:
+                                replay.sweep_center, targets = resume_targets(resumed, center, automatic_targets)
+                            else:
+                                targets = automatic_targets(center)
+                            if fixed_camera and not resumed:
                                 targets = center + .5 * (targets - center)
                                 replay.sweep_center = center.copy()
                         except ValueError as error:
                             status = str(error)
                             print(status, flush=True)
                             continue
+                    started = True
                     pending = deque(range(1, len(targets)))
                     moving = pool.submit(replay.visit, targets[0], first=True)
                 if moving is not None:
@@ -411,6 +502,10 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                             break
                         moving = None
                         arrival_ns = node.get_clock().now().nanoseconds
+                        deadline = time.monotonic() + 10.
+                        last_attempt = (0, 0)
+                        reason = "새 동기 영상 대기"
+                        next_retry_log = time.monotonic() + 2.
                     continue
                 key = 0
                 if arrival_ns is not None:
@@ -419,22 +514,30 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                         break
                     now_ns = node.get_clock().now().nanoseconds
                     image_ns = Time.from_msg(msg.header.stamp).nanoseconds
-                    if args.auto and now_ns - arrival_ns > 2_000_000_000 and abs(now_ns - image_ns) > 1_000_000_000:
+                    if args.auto and not wrist_reference and now_ns - arrival_ns > 2_000_000_000 and abs(now_ns - image_ns) > 1_000_000_000:
                         print("Camera stream stale; stopping automatic motion", flush=True)
                         break
                     settled_frame = image_ns > arrival_ns + 400_000_000
                     if dual and (pair is None or ref_info is None or not settled_frame
-                                 or ref_stamp <= arrival_ns + 400_000_000):
-                        if now_ns - arrival_ns > 2_000_000_000:
+                                 or ref_stamp <= arrival_ns + 400_000_000
+                                 or (wrist_reference and (image_ns <= last_attempt[0] or ref_stamp <= last_attempt[1]))):
+                        if not wrist_reference and now_ns - arrival_ns > 2_000_000_000:
                             print("No fresh synchronized camera pair after settling; stopping", flush=True)
                             break
                         status = "Waiting for settled synchronized images"
+                        if wrist_reference and time.monotonic() >= next_retry_log:
+                            print(f"제자리 동기화 재시도 | {reason} | 새 영상 대기", flush=True)
+                            next_retry_log = time.monotonic()+2.
+                        continue
+                    if resumed and target_index == 0 and not capture_ready:
+                        reason = "이어 촬영 전 양쪽 24개 기준점 확인 대기"
+                        status = "Resume: waiting for 24/24 in both cameras"
                         continue
                     if settled_frame and require_full_board and not full_board:
                         status = f"Skipping pose {target_index+1}: ChArUco corners {count}/{len(board_ids)}"
                         skip_pose = True
                     elif settled_frame and dual and (ref_pose is None or ref_stamp <= arrival_ns + 400_000_000):
-                        status = f"Skipping pose {target_index+1}: missing settled worktable detection ({ref_count}/24)"
+                        status = f"Skipping pose {target_index+1}: missing settled {second} detection ({ref_count}/24)"
                         skip_pose = True
                     elif settled_frame and capture_ready:
                         key = 32
@@ -448,15 +551,33 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                 if abs((node.get_clock().now()-stamp).nanoseconds) > 1e9:
                     status = "Image stale"
                     continue
+                if wrist_reference:
+                    last_attempt = (stamp.nanoseconds, ref_stamp)
                 try:
                     wrist, joints = feedback.at_rest(stamp.nanoseconds)
                 except ValueError as exc:
                     status = str(exc)
-                    print(status, flush=True)
+                    if wrist_reference:
+                        reason = status
+                        if time.monotonic() >= next_retry_log:
+                            print(f"제자리 동기화 재시도 | {reason}", flush=True)
+                            next_retry_log = time.monotonic()+2.
+                    else:
+                        print(status, flush=True)
+                    continue
+                if wrist_reference and time.monotonic() >= deadline:
                     continue
                 if replay and not np.allclose(joints, targets[target_index], atol=.01, rtol=0):
                     print("Replay stopped: physical pose differs from target", flush=True)
                     break
+                if resumed and target_index == 0:
+                    try:
+                        check_board(reference_boards, ref_pose)
+                        check_board([f @ flange_camera @ b for f, b in samples], wrist @ flange_camera @ pose)
+                    except ValueError as error:
+                        print(f"이어 촬영 중단 | {error}", flush=True)
+                        break
+                    print("양쪽 보정판 위치 확인 완료 | 이어 촬영", flush=True)
                 duplicate = False
                 for index, (prior, _) in enumerate(samples, 1):
                     mm = 1000 * np.linalg.norm(wrist[:3, 3] - prior[:3, 3])
@@ -473,9 +594,9 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                     record = dict(joints_rad=joints.tolist(), parent='fairino_flange', pose_source=feedback.source, stamp_ns=stamp.nanoseconds, base_T_wrist=wrist.tolist(),
                                   color_T_board=pose.tolist(), rms_px=float(rms), corners=count)
                     if dual:
-                        reference_boards.append(base_camera @ ref_pose)
-                        record.update(worktable_stamp_ns=ref_stamp, worktable_T_board=ref_pose.tolist(),
-                                      worktable_rms_px=float(ref_rms), worktable_corners=ref_count)
+                        reference_boards.append(ref_pose if wrist_reference else base_camera @ ref_pose)
+                        record.update({f'{second}_stamp_ns': ref_stamp, f'{second}_T_board': ref_pose.tolist(),
+                                       f'{second}_rms_px': float(ref_rms), f'{second}_corners': ref_count})
                     with (folder/'samples.jsonl').open('a') as out:
                         print(json.dumps(record), file=out)
                     samples.append((wrist, pose))
@@ -505,7 +626,9 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                     status = "Collect 12 or more poses"
                     continue
                 try:
-                    if dual:
+                    if wrist_reference:
+                        result, mm, deg, stats = fixed_from_wrist(samples, reference_boards, flange_camera, previous)
+                    elif dual:
                         trial = dual_estimate(samples[:-1], reference_boards[:-1])
                         wrist, board_pose = samples[-1]
                         delta = np.linalg.inv(reference_boards[-1]) @ wrist @ trial @ board_pose
@@ -530,16 +653,26 @@ def main(*, fixed_camera=False, result_dir=None, camera=None):
                         print(f"Calibration failed: {error}", flush=True)
                         break
                     continue
-                data = dict(parent='base_link' if fixed_camera else 'fairino_flange', child=msg.header.frame_id, units='m',
+                data = dict(parent='base_link' if fixed_camera else 'fairino_flange', child=second_frame if wrist_reference else msg.header.frame_id, units='m',
                             parent_T_child=result.tolist(), samples=len(samples),
                             last_pose_holdout_mm=float(mm), last_pose_holdout_deg=float(deg))
-                if dual:
+                if wrist_reference:
+                    data.update(method="dual_camera_wrist_reference", reference_calibration=anchor,
+                                board_center_error=stats)
+                    for key, label in [('previous', '기존'), ('candidate', '신규')]:
+                        if key in stats:
+                            print(f"{label} 보정판 중심 | 적재함 - 손목 Z 중앙값 {stats[key]['median_z_mm']:+.2f} mm"
+                                  f" | 3D 거리 95백분위 {stats[key]['p95_xyz_mm']:.2f} mm")
+                elif dual:
                     data.update(method="dual_camera_worktable_reference", reference_calibration=anchor)
                 payload = json.dumps(data, indent=2)
                 (folder / 'result.json').write_text(payload)
-                latest_file = folder / 'latest.tmp'
-                latest_file.write_text(payload)
-                latest_file.replace(result_dir / 'result.json')
+                if wrist_reference:
+                    print(f"적재함 보정 후보 저장 | {folder / 'result.json'} | 기존 보정 및 RViz 유지", flush=True)
+                else:
+                    latest_file = folder / 'latest.tmp'
+                    latest_file.write_text(payload)
+                    latest_file.replace(result_dir / 'result.json')
                 status = f"Result saved; holdout {mm:.1f} mm / {deg:.2f} deg"
                 print(status, flush=True)
                 if args.auto:

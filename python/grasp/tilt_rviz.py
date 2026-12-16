@@ -105,7 +105,8 @@ def path(planner, start, front, above, target, angle, plane, others, payload, *,
             label = label.replace('경사', '수직')
         print(label, '계획 중', flush=True)
         distance = np.linalg.norm(goal[:3, 3]-prev[:3, 3])
-        tr, joints = plan_leg(planner, planner.cart, planner.fk, joints, goal, jaw, distance)
+        tr, joints = plan_leg(planner, planner.cart, planner.fk, joints, goal, jaw, distance,
+                              transit=index in (0, 5))
         pose_check(flange(joints), goal)
         # Keep the controller trajectory untouched. Only its display copy gets a jaw.
         legs.append((label, goal, jaw, tr))
@@ -145,14 +146,17 @@ def check_closure(pose, plane, others):
 
 
 def plan_cycle(node, start, front, choices, plane, payload, *, planner=None,
-               entry=None, return_front=True):
+               entry=None, return_front=True, inspect_path=None):
     require(choices, '검사 통과 후보 없음')
     if planner is None:
         planner = Planner(node)
     joints, prev = entry if entry is not None else (start, front)
     pose_check(fk_pose(planner, planner.fk, joints), prev)
     pose_check(flange(joints), prev)
+    inspected = set()
     for (_, sign, above, target, angle, others), width in choices:
+        if inspect_path and sign in inspected:
+            continue
         mode = f'{sign*30:+d}° 경사' if sign else '복원 파지점'
         for flip in ((1, -1) if sign else (1,)):
             roll = np.diag([flip, flip, 1, 1])
@@ -160,6 +164,9 @@ def plan_cycle(node, start, front, choices, plane, payload, *, planner=None,
                 check_closure(target@roll, plane, others)
                 display, legs = path(planner, start, front, above@roll, target@roll, angle, plane, others, payload,
                                      entry=entry, return_front=return_front)
+                if inspect_path:
+                    inspected.add(sign)
+                    inspect_path(planner, display, legs)
             except ValueError as exc:
                 print(f'{mode} | 손목 반전 {flip < 0} | {exc}')
                 continue

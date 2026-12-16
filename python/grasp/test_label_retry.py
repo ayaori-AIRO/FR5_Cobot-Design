@@ -1,4 +1,4 @@
-"""Offline conditional label scans, with no ROS dispatch."""
+"""Offline inline label scans, with no ROS dispatch."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -17,50 +17,57 @@ class LabelRetryTest(unittest.TestCase):
         self.centers = np.array([[.67, .15, .06], [.66, -.2, .07], [.62, -.12, .05]])
         self.rows = [dict(id=i, code='unknown', hits=[]) for i in (1, 2, 3)]
 
-    def test_sides_by_base_y_not_id(self):
-        self.assertEqual(retry.needed(self.rows, self.centers),
-                         {'label_right': [2, 3], 'label_left': [1]})
-        self.rows[1]['code'] = 'conflict'
-        self.rows[2]['code'] = 'H4'
-        self.assertEqual(retry.needed(self.rows, self.centers), {'label_left': [1]})
-        self.rows[0]['code'] = 'F2'
-        self.assertEqual(retry.needed(self.rows, self.centers), {})
-
-    def test_only_unknown_on_requested_side_changes(self):
-        self.rows[2]['code'] = 'F2'
-        results = [dict(code='H4', hits=[dict(view='label_right', code='H4', similarity=.95)]) for _ in self.rows]
+    def test_both_views_contribute_even_if_already_classified(self):
+        self.rows[0].update(code='H4', hits=[dict(view='front', code='H4', similarity=.90)])
         with TemporaryDirectory() as tmp, patch('reconstruction.read_view', return_value=(None, [], None)), \
-                patch('scan_labels.inspect_labels', return_value=results):
+                patch('scan_labels.inspect_labels') as inspect:
             folder = Path(tmp)
             (folder/'workspace.json').write_text('{}')
-            (folder/'label_right.npz').touch()
+            for name in retry.POSES:
+                (folder/f'{name}.npz').touch()
+            inspect.side_effect = [[dict(hits=[dict(view=name, code='H4', similarity=.95)]),
+                                    dict(hits=[]), dict(hits=[])] for name in retry.POSES]
             retry.merge_views(folder, self.rows, self.centers, Mock())
-        self.assertEqual([r['code'] for r in self.rows], ['unknown', 'H4', 'F2'])
-        self.assertEqual(self.rows[1]['hits'][0]['view'], 'label_right')
+        self.assertEqual({h['view'] for h in self.rows[0]['hits']}, {'front','label_right','label_left'})
+        self.assertEqual(self.rows[0]['code'], 'H4')
 
-    @patch('label_retry.saved_scene')
-    @patch('label_retry.checked_path')
-    def test_round_trips_once_and_in_order(self, check, scene):
-        routes = {name: (np.deg2rad(angles), [(None, None, name)], [(None, None, name+'_back')])
-                  for name, angles in retry.POSES.items()}
+    def test_inline_scan_and_timeout(self):
+        import scanning
+        import reconstruction
+        self.assertEqual(set(reconstruction.VIEWS), {'worktable','front','right','left','top'})
+        order = ['front','right','label_right','top','left','label_left','return_front']
+        for gap in (False, True):
+            motion = Mock()
+            motion.stop.is_set.return_value = False
+            q = np.zeros(6)
+            motion.feedback.at_rest.return_value = flange(q), q
+            sample = (None, None, flange(q), q)
+            calls = []
+            motion.execute_checked.side_effect = calls.append
+            routes = {name: [(q,q,name)] for name in ('label_right','top','label_left','return_front')}
+            plans = {name: (q, name if name in ('right','left') else None) for name in order}
+            right = [scanning.ImageFeedbackTimeout()]*2 if gap else [sample]*3
+            with TemporaryDirectory() as tmp, patch.object(scanning, 'HERE', Path(tmp)), \
+                    patch('scanning.verify_return'), patch('scanning.capture_worktable',return_value=sample), \
+                    patch('scanning.capture',side_effect=[sample,sample,*right,sample,sample,*[sample]*3]), \
+                    patch('scanning.save_view',side_effect=lambda folder,name,*a,**kw:calls.append('save '+name)), \
+                    patch('scanning.wrist_transform',return_value=np.eye(4)),patch('time.sleep'), \
+                    patch.object(retry,'recheck_routes') as recheck:
+                scanning.scan(motion,Mock(),Mock(),plans,{},.4,routes=routes,ready=Mock())
+            recheck.assert_called_once()
+            saved_right = [] if gap else ['save '+n for n in retry.view_names('label_right')]
+            self.assertEqual(calls, ['save worktable','save front','right','save right','label_right',
+                                     *saved_right,'top','save top','left','save left','label_left',
+                                     *['save '+n for n in retry.view_names('label_left')],'return_front'])
+
+    def test_wrong_departure_pose_stops(self):
         motion = Mock()
         motion.stop.is_set.return_value = False
-        samples = [(None, None, flange(q), q) for q, *_ in routes.values()]
-        motion.feedback.at_rest.side_effect = [(s[2], s[3]) for s in samples for _ in range(2)]
-        actions = []
-        motion.execute_checked.side_effect = actions.append
-        with TemporaryDirectory() as tmp, patch('scanning.verify_return'), \
-                patch('label_retry.time.sleep'), patch('scanning.capture', side_effect=[s for s in samples for _ in range(3)]), \
-                patch('scanning.save_view') as save, patch('scanning.wrist_transform', return_value=np.eye(4)), \
-                patch('label_retry.initial_labels', return_value=retry.needed(self.rows, self.centers)):
-            save.side_effect = lambda folder, name, *_: actions.append(name+'_saved')
-            np.savez(Path(tmp)/'front.npz', base_T_flange=np.eye(4), joints_rad=np.zeros(6))
-            retry.revisit(Path(tmp), {}, motion, Mock(), routes, Mock(), Mock())
-        self.assertEqual([c.args[0] for c in motion.execute_checked.call_args_list],
-                         ['label_right', 'label_right_back', 'label_left', 'label_left_back'])
-        self.assertEqual([c.args[1] for c in save.call_args_list],
-                         [v for n in retry.POSES for v in retry.view_names(n)])
-        self.assertLess(actions.index('label_right_saved'), actions.index('label_right_back'))
+        q = np.zeros(6)
+        motion.feedback.at_rest.return_value = flange(q), q+.02
+        with patch.object(retry, 'capture_labels'), self.assertRaisesRegex(ValueError, '관절 자세 불일치'):
+            retry.visit(None, 'label_right', motion, None, q, Mock())
+        motion.execute_checked.assert_not_called()
 
     def test_capture_retries_only_transient_failures(self):
         from scanning import CameraTimeout
@@ -105,40 +112,11 @@ class LabelRetryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'moving'):
             scanning.capture(camera, motion.feedback, 100, q, motion.stop, label_view=True)
 
-    @patch('label_retry.saved_scene')
-    @patch('label_retry.checked_path')
-    def test_right_sync_timeout_requires_fresh_return_check_before_left(self, check, scene):
-        from scanning import ImageFeedbackTimeout
-        routes = {name: (np.deg2rad(angles), [(None, None, name)], [(None, None, name+'_back')])
-                  for name, angles in retry.POSES.items()}
-        right, left = [(flange(q), q) for q, *_ in routes.values()]
-        for state in (right, (right[0], right[1]+.02)):
-            motion = Mock()
-            motion.stop.is_set.return_value = False
-            motion.feedback.at_rest.side_effect = [right, state, left, left]
-            with TemporaryDirectory() as tmp, patch('scanning.verify_return'), \
-                    patch('label_retry.time.sleep'), patch('scanning.capture', side_effect=[
-                        ImageFeedbackTimeout(), ImageFeedbackTimeout(), *[(None, None, *left)]*3]) as capture, \
-                    patch('scanning.save_view') as save, patch('scanning.wrist_transform', return_value=np.eye(4)), \
-                    patch('label_retry.initial_labels', return_value={'label_right': [2], 'label_left': [3]}):
-                np.savez(Path(tmp)/'front.npz', base_T_flange=np.eye(4), joints_rad=np.zeros(6))
-                args = Path(tmp), {}, motion, Mock(), routes, Mock(), Mock()
-                if state is right:
-                    retry.revisit(*args)
-                    self.assertEqual(capture.call_count, 5)
-                    self.assertEqual([c.args[1] for c in save.call_args_list], list(retry.view_names('label_left')))
-                    self.assertEqual([c.args[0] for c in motion.execute_checked.call_args_list],
-                                     ['label_right', 'label_right_back', 'label_left', 'label_left_back'])
-                else:
-                    with self.assertRaisesRegex(ValueError, '복귀 시작 관절 자세 불일치'):
-                        retry.revisit(*args)
-                    motion.execute_checked.assert_called_once_with('label_right')
-
     def test_second_frame_fills_unknown_and_preserves_conflict(self):
         def frame(*codes):
             return [dict(hits=[dict(code=c, similarity=.9)] if c else []) for c in codes]
         frames = [frame(None, None, 'F2'), frame(None, 'F5', 'F2'), frame(None, None, 'H4')]
-        self.rows[0]['code'] = 'N1'
+        self.rows[0].update(code='N1', hits=[dict(code='N1', similarity=.91)])
         with TemporaryDirectory() as tmp, patch('reconstruction.read_view', return_value=(None, [], None)), \
                 patch('scan_labels.inspect_labels', side_effect=frames):
             folder = Path(tmp)
@@ -168,7 +146,7 @@ class LabelRetryTest(unittest.TestCase):
     def test_failed_return_replans_both_legs_before_display(self):
         motion = Mock()
         motion.stop.is_set.return_value = False
-        display = SimpleNamespace(trajectory=[])
+        finish = np.ones(6)
         front = np.zeros(6)
         target = np.deg2rad(retry.POSES['label_left'])
         via = target + .01
@@ -177,29 +155,26 @@ class LabelRetryTest(unittest.TestCase):
         minima = np.array([151., 162., 50.])
         plans = [([leg(front, target, 'discard')], minima), ValueError('blocked'),
                  ([leg(front, via, 'a'), leg(via, target, 'b')], minima),
-                 ([leg(target, via, 'c'), leg(via, front, 'd')], minima)]
+                 ([leg(target, via, 'c'), leg(via, finish, 'd')], minima)]
         with patch.object(retry, 'POSES', {'label_left': retry.POSES['label_left']}), \
                 patch('scanning.inverse_kinematics', return_value=via), \
-                patch('pick_one.pose_check'), patch.object(retry, 'plan_route', side_effect=plans):
-            routes = retry.preview_routes(motion, display, front, Mock(), Mock())
-        np.testing.assert_allclose(routes['label_left'][0], target)
-        self.assertEqual(display.trajectory, list('abcd'))
+                patch('pick_one.pose_check'), patch.object(retry, 'plan_route', side_effect=plans) as plan:
+            goal, incoming, outgoing = retry.preview_route(motion,Mock(),'label_left',front,finish,Mock(),slow=True)
+        self.assertTrue(all(c.kwargs['slow'] for c in plan.call_args_list))
+        np.testing.assert_allclose(goal, target)
+        self.assertEqual([tr for _,_,tr in incoming+outgoing], list('abcd'))
+        np.testing.assert_equal(outgoing[-1][1], finish)
         motion.execute_checked.assert_not_called()
 
     def test_blocked_saved_return_prevents_departure(self):
-        motion = Mock()
-        motion.stop.is_set.return_value = False
-        routes = {'label_left': (None, [(None, None, 'out')], [(None, None, 'back')])}
-        with TemporaryDirectory() as tmp, patch.object(retry, 'saved_scene'), \
-                patch.object(retry, 'initial_labels', return_value={'label_left': [1]}), \
-                patch.object(retry, 'checked_path', side_effect=[None, ValueError('blocked')]):
-            np.savez(Path(tmp)/'front.npz', base_T_flange=np.eye(4), joints_rad=np.zeros(6))
-            retry.revisit(Path(tmp), {}, motion, Mock(), routes, Mock(), Mock())
-        motion.execute_checked.assert_not_called()
+        routes = {'label_left': [(None, None, 'out')], 'return_front': [(None, None,'back')]}
+        with patch.object(retry, 'saved_scene'), patch.object(retry, 'checked_path',
+                side_effect=[None, ValueError('blocked')]), self.assertRaisesRegex(ValueError, 'blocked'):
+            retry.recheck_routes(None, {}, routes, Mock())
 
     def test_stop_prevents_fallback(self):
         motion = Mock()
         motion.stop.is_set.return_value = True
         with self.assertRaisesRegex(ValueError, '중단 요청'):
-            retry.preview_routes(motion, Mock(), np.zeros(6), Mock(), Mock())
+            retry.preview_route(motion, Mock(), 'label_right', np.zeros(6), np.ones(6), Mock())
         motion.plan.call_async.assert_not_called()

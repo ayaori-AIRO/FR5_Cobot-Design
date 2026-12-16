@@ -195,7 +195,9 @@ class LabelPanel(QWidget):
             return
         row = self.rows[index]
         details = f"물체 {row['id']} · 검출 영상"
-        if row.get('retry_view'):
+        if 'bottom_frames' in row:
+            details = f"물체 {row['id']} · 바닥면 검사 {row['bottom_frames']}장"
+        elif row.get('retry_view'):
             details += ' · ' + VIEWS[row['retry_view']]
         work = [h for h in row['hits'] if h['view'] == 'worktable']
         if len(work) == 1 and 'total_frames' in work[0]:

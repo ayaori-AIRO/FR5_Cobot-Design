@@ -15,7 +15,7 @@ from scipy.spatial.transform import Rotation
 from scipy.spatial import cKDTree
 
 from camera import Camera, DEPTH_FRAMES, median_depth
-from scanning import FlangeFeedback, JOINTS, Replay, workspace
+from scanning import TRAVEL_SCALING, TRAVEL_ACCELERATION, FlangeFeedback, JOINTS, Replay, workspace
 from reconstruction import latest, load_shapes, read_view, saved_obstacles
 from grasp_planning import (pick_targets, MIN_NEIGHBOR_MM, OPEN_TIP_M,
                             require, sweep_clearance_mm)
@@ -287,15 +287,25 @@ def fk_pose(motion, fk, joints):
     return result
 
 
-def plan_leg(motion, cart, fk, joints, target, angle, distance):
+# MoveIt velocity and acceleration fractions, average flange displacement in m/s.
+BOTTOM_PROFILE = (.16, .20, .150)
+HANDLING_PROFILE = (.10, .12, .100)
+TRANSIT_PROFILE = (TRAVEL_SCALING, TRAVEL_ACCELERATION, .150)
+
+
+def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False, bottom=False):
+    require(not (transit and bottom), '상공 이동과 바닥면 검사 속도 중복 지정')
+    profile = TRANSIT_PROFILE if transit else HANDLING_PROFILE
+    scaling, acceleration, linear_limit = BOTTOM_PROFILE if bottom else profile
+    joint_limit = 3.15 * scaling
     waypoint = Pose()
     v, q = waypoint.position, waypoint.orientation
     v.x, v.y, v.z = (target[:3, 3] - .100*target[:3, 2]).tolist()
     q.x, q.y, q.z, q.w = Rotation.from_matrix(target[:3, :3]).as_quat().tolist()
     req = GetCartesianPath.Request(group_name='fairino5_v6_group', link_name='wrist3_link',
                                    waypoints=[waypoint], max_step=.003, avoid_collisions=True,
-                                   jump_threshold=3., max_velocity_scaling_factor=.03,
-                                   max_acceleration_scaling_factor=.03)
+                                   jump_threshold=3., max_velocity_scaling_factor=scaling,
+                                   max_acceleration_scaling_factor=acceleration)
     req.header.frame_id = 'base_link'
     req.start_state.is_diff = True
     req.start_state.joint_state.name = JOINTS + [JAW]
@@ -310,8 +320,8 @@ def plan_leg(motion, cart, fk, joints, target, angle, distance):
             and np.max(abs(np.diff(path, axis=0))) < .09 and times[0] >= 0
             and np.all(np.diff(times) > 0), '궤적 관절 또는 시간 오류')
     pose_check(fk_pose(motion, fk, path[-1]), target)
-    scale = max(1., np.max(abs(np.diff(path, axis=0))/np.diff(times)[:, None])/.12,
-                distance/(times[-1]-times[0])/.025)
+    scale = max(1., np.max(abs(np.diff(path, axis=0))/np.diff(times)[:, None])/joint_limit,
+                distance/(times[-1]-times[0])/linear_limit)
     for point, t in zip(jt.points, times):
         duration = point.time_from_start
         duration.sec, duration.nanosec = divmod(round(t*scale*1e9), 10**9)
@@ -423,17 +433,17 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
         display.trajectory_start.joint_state.position = joints.tolist()
         paths = {}
 
-        def append_leg(label, target, angle=0.):
+        def append_leg(label, target, angle=0., *, transit=False):
             nonlocal joints, prev
             print(label, '계획 중', flush=True)
             distance = np.linalg.norm(target[:3, 3]-prev[:3, 3])
-            trajectory, joints = plan_leg(motion, cart, fk, joints, target, angle, distance)
+            trajectory, joints = plan_leg(motion, cart, fk, joints, target, angle, distance, transit=transit)
             display.trajectory.append(trajectory)
             prev = target
             return trajectory
 
         def return_leg():
-            tr = append_leg('정면 복귀', front_pose)
+            tr = append_leg('정면 복귀', front_pose, transit=True)
             require(np.max(abs(joints-front)) < .008, '정면 복귀 관절 불일치')
             return tr
 
@@ -442,7 +452,7 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
             legs = []
             for i, target in enumerate(targets):
                 angle = .93*(1-width/95) if i in (2, 3) else 0.
-                legs.append(append_leg(STAGES[i], target, angle))
+                legs.append(append_leg(STAGES[i], target, angle, transit=i == 0))
             legs.append(return_leg())
             paths[number] = legs
         pub.publish(display)

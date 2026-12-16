@@ -4,6 +4,7 @@ import time
 from collections import deque
 from threading import Thread
 
+import bottom_label as bottom
 import cv2
 import numpy as np
 import rclpy
@@ -226,7 +227,7 @@ def verify_vertical(folder, goal, model, edges, number, observe, confirm):
 
 
 def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode='경사', *,
-                  confirmed=False, replacement=None, entry=None, return_front=True):
+                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None):
     validate_legs(legs, return_front=return_front)
     initial = entry if entry is not None else (start, front)
 
@@ -258,6 +259,20 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
         motion.execute_checked(trajectory)
         time.sleep(.4)
         wait_arrival(motion, goal, None if held is None else lambda: check_held(send, held))
+        if index == 2 and inspection is not None:
+            extra, photograph = inspection
+            def guard():
+                require(not motion.stop.is_set(), '중단 요청')
+                check_held(send, held)
+            for step, (name, expected, _, path) in enumerate(extra):
+                guard()
+                print(name, flush=True)
+                motion.execute_checked(path)
+                time.sleep(.4)
+                wait_arrival(motion, expected, guard)
+                if step == 2:
+                    photograph(expected, guard)
+                guard()
         if index in (1, 3):
             # Check the actual flange pose before closing or releasing.
             pose, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
@@ -302,6 +317,20 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
     order = batch_order(folder, models) if batch else [number]
     require(order and all(matches.get(i) for i in order), '물체 판정 또는 파지 후보 없음')
     config = json.loads((folder/'workspace.json').read_text())
+    inspect_ids = bottom.pending(folder, models) if batch else set()
+    inspections = {}
+    def scene_for(i):
+        return np.vstack([np.asarray(unassigned).reshape(-1, 3)*1000,
+                          *(v for j, v in models.items() if j != i)])
+    def inspect_options(i):
+        if i not in inspect_ids:
+            return {}
+
+        def plan_inspection(planner, display, legs):
+            print(f'물체 {i} | 미확인 라벨 바닥면 검사 계획', flush=True)
+            inspections[i] = bottom.plan(node, display, legs, models[i], scene_for(i), config, planner)
+        return dict(inspect_path=plan_inspection)
+
     unassigned = []
     points, objects, _, depth, *_ = read_view(folder, 'worktable', config, obstacles=unassigned)
     if live_check:
@@ -329,7 +358,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             print(f'물체 {i} 계획 중', flush=True)
             display, legs, width, sign = plan_cycle(
                 node, start, front, matches[i], plane, models[i],
-                entry=entry, return_front=return_front)
+                entry=entry, return_front=return_front, **inspect_options(i))
             validate_legs(legs, return_front=return_front)
             entry = None if return_front else end_state(legs)
             plans[i] = (legs, width, sign)
@@ -341,6 +370,10 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         if not execute:
             print('RViz 전체 경로 미리보기 완료. 실제 이동 및 그리퍼 명령 없음.')
             return
+        if inspect_ids:
+            from scan_labels import detector
+            model = detector()
+            fixed_rgb = Camera(node)
         feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
         motion = Replay(node, feedback)
         if stop is not None:
@@ -363,12 +396,15 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         # additionally check the full 3D path immediately before each pick.
         pending = [(i, legs[0][1], None if sign else legs[1][1])
                    for i, (legs, _, sign) in plans.items()] if batch else []
+        if inspect_ids:
+            bottom.camera_ready(fixed_rgb, config)
         if batch:
             require(np.max(abs(motion.measured()-start)) < .01, '스캔 정면 자세에서 시작하세요.')
             require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
             if live_check:
                 verify_live(camera, node, config, clouds, (), pending)
-            answer = (confirm or input)('전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
+            detail = f'물체 {sorted(inspect_ids)} 바닥면 회전 검사 포함 | ' if inspect_ids else ''
+            answer = (confirm or input)(detail + '전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
             require(answer.strip().upper() == 'A', '실행 취소')
 
         planner = None
@@ -379,6 +415,8 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             print(f'물체 {i} 시작 ({len(completed)+1}/{len(order)})', flush=True)
 
             def validate_scene():
+                if i in inspections:
+                    bottom.camera_ready(fixed_rgb, config)
                 after = None
 
                 def observe():
@@ -405,6 +443,8 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                     check_open_descent(target_points, legs[1][1])
                 all_points = np.vstack([np.empty((0, 3)), *neighbors])
                 recheck(legs, plane, models[i], all_points)
+                if i in inspections:
+                    bottom.verify(inspections[i], legs[1][1], plane, models[i], all_points)
 
                 def check_pose(pose):
                     check_closure(pose, plane, all_points)
@@ -413,14 +453,26 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
 
                 return check_pose
 
+            inspection_result = None
+
+            def photograph(expected, guard):
+                nonlocal inspection_result
+                face = bottom.transform(bottom.support(models[i], plane), legs[1][1], expected)
+                try:
+                    inspection_result = bottom.inspect(motion, fixed_rgb, model, config, face, guard)
+                except cv2.error as exc:
+                    print(f'바닥면 영상 처리 실패 | {exc}', flush=True)
+                    inspection_result = dict(code='unknown', hits=[], frames=0)
+
             blocked = np.empty((0, 3))
             replacement = None
             while True:
                 try:
+                    opts = {'inspection': (inspections[i], photograph)} if i in inspections else {}
                     execute_cycle(motion, send, legs, width, start, front, validate_scene,
                                   mode=f'{sign*30:+d}° 경사' if sign else '수직',
                                   confirmed=batch and replacement is None, replacement=replacement,
-                                  entry=entry, return_front=return_front)
+                                  entry=entry, return_front=return_front, **opts)
                     break
                 except CandidateBlocked as exc:
                     # Only raised by the stationary wrist/pad check in validate_scene.
@@ -434,12 +486,14 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                         planner.wait = motion.wait
                     choices = remaining_choices(matches[i], blocked)
                     display, legs, width, sign = plan_cycle(
-                        node, start, front, choices, plane, models[i], planner=planner)
+                        node, start, front, choices, plane, models[i], planner=planner, **inspect_options(i))
                     validate_legs(legs)
                     if batch:
                         pending[0] = (i, legs[0][1], legs[1][1])
                     replacement = lambda: publish_paths(pub, [display])
 
+            if inspection_result is not None:
+                bottom.record(folder, i, inspection_result)
             completed.append(i)
             pending = pending[1:]
             print('완료한 물체', completed, flush=True)

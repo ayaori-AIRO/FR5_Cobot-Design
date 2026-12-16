@@ -166,7 +166,7 @@ class ScanTest(unittest.TestCase):
         self.assertEqual([c.args[0] for c in feedback.at_rest.call_args_list], [110, 140, 170])
         self.assertEqual(cam.stamp_ns, 170)
 
-    def test_scan_speed_only_changes_scan_requests(self):
+    def test_scan_travel_and_slow_profiles(self):
         start, goal = np.zeros(6), np.full(6, .1)
         fast = scanning.scan_request(start, goal).motion_plan_request
         slow = scanning.scan_request(start, goal, slow=True).motion_plan_request
@@ -174,8 +174,8 @@ class ScanTest(unittest.TestCase):
         self.assertEqual(slow, original)
         self.assertEqual(slow.max_velocity_scaling_factor, .05)
         self.assertEqual(slow.max_acceleration_scaling_factor, .05)
-        self.assertEqual(fast.max_velocity_scaling_factor, .10)
-        self.assertEqual(fast.max_acceleration_scaling_factor, .10)
+        self.assertEqual(fast.max_velocity_scaling_factor, .12)
+        self.assertEqual(fast.max_acceleration_scaling_factor, .20)
         self.assertEqual(fast.goal_constraints, slow.goal_constraints)
         self.assertEqual(fast.start_state, slow.start_state)
 
@@ -187,7 +187,7 @@ class ScanTest(unittest.TestCase):
         motion.node.get_clock.return_value.now.return_value.nanoseconds = 1
         motion.measured.return_value = target
         plans = {name: (target, None) for name in
-                 ('front', 'right', 'via1', 'left', 'top', 'return_front')}
+                 ('front', 'right', 'top', 'left', 'return_front')}
 
         def camera():
             cam = Mock()
@@ -219,7 +219,7 @@ class ScanTest(unittest.TestCase):
                         self.assertEqual(len(data['label_bgr']), 14)
                     else:
                         self.assertNotIn('label_bgr', data.files)
-                    np.testing.assert_array_equal(data['depth_m'], i or 8)
+                    np.testing.assert_array_equal(data['depth_m'], [8,1,2,4,3][i])
             motion.execute_checked.assert_not_called()
 
     def test_delayed_burst_uses_only_fresh_frames(self):

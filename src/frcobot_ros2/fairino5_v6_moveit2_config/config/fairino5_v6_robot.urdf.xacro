@@ -56,13 +56,13 @@
         <origin xyz="0.00253897709 -0.07505627962 0.02283531974" rpy="0.46111119697 -1.54694537744 1.10700622074"/>
     </xacro:sensor_d435i>
 
-    <!-- Fixed D435i 263622079687. The mount pose accounts for the measured
+    <!-- Fixed D435i 263622079687, loading_box_wrist_handeye_g7kam_i1. The mount pose accounts for the measured
          loading_box_link to color optical TF and the tripod screw offset. -->
-    <xacro:property name="loading_mount_x" value="0.04530114"/>
-    <xacro:property name="loading_mount_y" value="0.97823580"/>
-    <xacro:property name="loading_mount_z" value="0.48143963"/>
+    <xacro:property name="loading_mount_x" value="0.03991314869"/>
+    <xacro:property name="loading_mount_y" value="0.96954790257"/>
+    <xacro:property name="loading_mount_z" value="0.48344382910"/>
     <xacro:sensor_d435i parent="base_link" name="loading_box" use_nominal_extrinsics="false">
-        <origin xyz="${loading_mount_x} ${loading_mount_y} ${loading_mount_z}" rpy="0.02262676 0.78163342 -1.59381275"/>
+        <origin xyz="${loading_mount_x} ${loading_mount_y} ${loading_mount_z}" rpy="-0.00035707857 0.79893857365 -1.56803387082"/>
     </xacro:sensor_d435i>
 
     <xacro:include filename="$(find fairino_description)/urdf/loading_box_camera_stand.xacro"/>
