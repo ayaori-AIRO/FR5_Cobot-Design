@@ -11,6 +11,49 @@ import scanning
 from silhouette import filter_pixels, outline
 
 
+class FrontReturnTest(unittest.TestCase):
+    def setUp(self):
+        self.motion = Mock()
+        self.motion.stop.is_set.return_value = False
+        self.front = np.eye(4), np.zeros(6)
+        pose = np.eye(4)
+        pose[:3, 3] = [.0001375, -.0008107, .003132]
+        self.offset = pose, np.full(6, .00526)
+        self.adjust = Mock()
+
+    def verify(self, *states):
+        self.motion.measured.side_effect = [state[1] for state in states]
+        self.motion.feedback.at_rest.side_effect = states
+        scanning.verify_return(self.motion, self.front, self.adjust)
+
+    def test_aligned(self):
+        self.verify(self.front)
+        self.adjust.assert_not_called()
+
+    @patch('scanning.time.sleep')
+    def test_single_correction(self, _):
+        self.verify(self.offset, self.front)
+        self.adjust.assert_called_once_with(self.offset[1], self.front[1])
+
+    @patch('scanning.time.sleep')
+    def test_failed_correction(self, _):
+        with self.assertRaisesRegex(ValueError, '3.24 mm'):
+            self.verify(self.offset, self.offset)
+        self.adjust.assert_called_once()
+
+    def test_outside_range(self):
+        self.offset[0][2, 3] = .007
+        with self.assertRaisesRegex(ValueError, '범위 초과'):
+            self.verify(self.offset)
+        self.adjust.assert_not_called()
+
+    def test_stop(self):
+        self.motion.stop.is_set.return_value = True
+        with self.assertRaisesRegex(ValueError, '중단 요청'):
+            self.verify(self.offset)
+        self.adjust.assert_not_called()
+
+
 class ScanFeedbackTest(unittest.TestCase):
     gap = "No FR5 feedback near image: FR5 feedback queries exceeded the sampling window"
 
@@ -33,6 +76,31 @@ class ScanFeedbackTest(unittest.TestCase):
         point.time_from_start.nanosec = 0
         self.tr.joint_trajectory.points = [point]
 
+    def test_slow_rpc_discards_interval_without_reconnecting(self):
+        from wrist_handeye import FlangeFeedback
+        clock = Mock()
+        clock.now.side_effect = [Mock(nanoseconds=t) for t in (0, 41_000_000, 70_000_000, 80_000_000)]
+        with patch('wrist_handeye.Thread'), patch('wrist_handeye.xmlrpc.client.ServerProxy') as rpc:
+            feedback = FlangeFeedback(clock, use_rpc=True, retry_slow_sample=True)
+            feedback.frames.append(('stale',))
+            controller = rpc.return_value.__enter__.return_value
+            for name in ('GetActualToolFlangePose', 'GetActualJointSpeedsDegree', 'GetActualJointPosDegree'):
+                getattr(controller, name).return_value = [0]*7
+            feedback.stop = Mock()
+            feedback.stop.is_set.side_effect = [False, False, False, True, True]
+            feedback.receive_rpc()
+            rpc.assert_called_once()
+            self.assertEqual([f[0] for f in feedback.frames], [75_000_000])
+            self.assertEqual(feedback.slow_samples, 1)
+            self.assertEqual(feedback.last_slow_ms, 41.)
+            self.assertEqual(feedback.error, 'No matching timestamp')
+            self.assertEqual([c.args[0] for c in feedback.stop.wait.call_args_list], [.02, .02])
+
+    def test_fresh_feedback_after_three_seconds(self):
+        with patch.object(scanning.Replay, 'measured', side_effect=[ValueError(self.gap), np.zeros(6)]), \
+                patch('scanning.time.monotonic', side_effect=[0., 4.]):
+            np.testing.assert_equal(self.motion.measured(), np.zeros(6))
+
     def test_recover_before_sending_only_once(self):
         with patch.object(scanning.Replay, 'measured', side_effect=[
                 ValueError(self.gap), ValueError('Incomplete FR5 feedback around image'), np.zeros(6)]), \
@@ -42,7 +110,7 @@ class ScanFeedbackTest(unittest.TestCase):
 
     def test_timeout_and_wrong_start_never_send(self):
         with patch.object(scanning.Replay, 'measured', side_effect=ValueError(self.gap)), \
-                patch('scanning.time.monotonic', side_effect=[0., 4.]), self.assertRaisesRegex(ValueError, '시간 초과'):
+                patch('scanning.time.monotonic', side_effect=[0., 9.]), self.assertRaisesRegex(ValueError, '시간 초과'):
             self.motion.execute_checked(self.tr)
         with patch.object(scanning.Replay, 'measured', side_effect=[ValueError(self.gap), np.ones(6)]), \
                 self.assertRaisesRegex(ValueError, 'Robot moved'):
@@ -69,6 +137,35 @@ class ScanFeedbackTest(unittest.TestCase):
 
 
 class ScanTest(unittest.TestCase):
+    def test_label_buffer_uses_intermediate_frame_and_rejects_old_rgb(self):
+        from collections import deque
+        from types import SimpleNamespace
+        def msg(t):
+            return SimpleNamespace(header=SimpleNamespace(stamp=SimpleNamespace(sec=0, nanosec=t)))
+        cam = scanning.Camera.__new__(scanning.Camera)
+        cam.queue = deque(maxlen=16)
+        cam.info = object()
+        def decode(rgb, depth, info):
+            cam.stamp_ns = depth.header.stamp.nanosec
+            return np.zeros((2,2,3)), np.ones((2,2))
+        cam._decode = decode
+        cam.receive(msg(98), msg(101))
+        cam.receive(msg(110), msg(110))
+        feedback = Mock(slow_samples=0)
+        def stationary(t):
+            if t == 110:
+                for stamp in (140, 170, 200):
+                    cam.receive(msg(stamp), msg(stamp))
+            if t != 170:
+                raise ValueError('Incomplete FR5 feedback around image')
+            return np.eye(4), np.zeros(6)
+        feedback.at_rest.side_effect = stationary
+        stop = Mock()
+        stop.is_set.return_value = False
+        scanning.capture(cam, feedback, 100, np.zeros(6), stop, label_view=True)
+        self.assertEqual([c.args[0] for c in feedback.at_rest.call_args_list], [110, 140, 170])
+        self.assertEqual(cam.stamp_ns, 170)
+
     def test_scan_speed_only_changes_scan_requests(self):
         start, goal = np.zeros(6), np.full(6, .1)
         fast = scanning.scan_request(start, goal).motion_plan_request
@@ -96,11 +193,12 @@ class ScanTest(unittest.TestCase):
             cam = Mock()
             stamps = iter(range(1, 16))
 
-            def read():
+            def read(**kwargs):
                 cam.stamp_ns = next(stamps)
                 return np.zeros((2, 2, 3), np.uint8), np.full((2, 2), cam.stamp_ns, np.float32)
 
             cam.read.side_effect = read
+            cam.read_color.side_effect = lambda: (cam.stamp_ns, np.zeros((2, 2, 3), np.uint8))
             cam.transform = np.eye(4)
             cam.optical_rays = np.ones((2, 2, 3))
             cam.info.k = np.eye(3)
@@ -117,6 +215,10 @@ class ScanTest(unittest.TestCase):
             for i, name in enumerate(reconstruction.VIEWS):
                 with np.load(folder/f'{name}.npz') as data:
                     self.assertEqual(data['depth_frames'], 1 if i else 15)
+                    if i == 0:
+                        self.assertEqual(len(data['label_bgr']), 14)
+                    else:
+                        self.assertNotIn('label_bgr', data.files)
                     np.testing.assert_array_equal(data['depth_m'], i or 8)
             motion.execute_checked.assert_not_called()
 
@@ -135,8 +237,12 @@ class ScanTest(unittest.TestCase):
             return value, np.full((2, 2), value, np.float32)
 
         camera.read.side_effect = read
+        camera.read_color.side_effect = lambda: (camera.stamp_ns, 99 if camera.stamp_ns < 4 else
+                                                1 + (camera.stamp_ns-3_000_000_000)//50_000_000)
         with patch.object(scanning, 'clearance', return_value=.3):
-            image, depth, _, _ = scanning.capture_worktable(camera, motion, 1, target, {}, .4)
+            colors = []
+            image, depth, _, _ = scanning.capture_worktable(camera, motion, 1, target, {}, .4, colors=colors)
+            self.assertEqual(colors, list(range(1, 16)))
         self.assertEqual(image, 15)
         np.testing.assert_array_equal(depth, 8)
         self.assertEqual([c.args[0] for c in motion.feedback.at_rest.call_args_list],
@@ -149,11 +255,51 @@ class ScanTest(unittest.TestCase):
         motion.node.get_clock.return_value.now.return_value.nanoseconds = 11_000_000_000
         camera.stamp_ns = 1
         camera.read.return_value = None
-        with patch.object(scanning, 'capture', return_value=(None, np.ones((2, 2)), None, None)), \
-                patch('scanning.time.monotonic', side_effect=[0, 1, 11]), \
-                patch('scanning.time.sleep'), self.assertRaisesRegex(ValueError, '0/15'):
+        camera.read_color.return_value = None
+        with patch('scanning.time.monotonic', side_effect=[0, 1, 11, 12, 13, 23]), \
+                patch('scanning.time.sleep'), self.assertRaisesRegex(scanning.WorktableTimeout, '0/15'):
             scanning.capture_worktable(camera, motion, 1, np.zeros(6), {}, .4)
+        self.assertEqual(camera.read.call_count, 2)
         motion.execute_checked.assert_not_called()
+
+    def test_timeout_then_fresh_independent_streams(self):
+        motion, camera = Mock(), Mock()
+        target = np.zeros(6)
+        motion.stop.is_set.return_value = False
+        motion.feedback.at_rest.return_value = np.eye(4), target
+        motion.node.get_clock.return_value.now.return_value.nanoseconds = 100
+        stamps = iter([1, 2] + list(range(100, 130)))
+
+        def depth():
+            camera.stamp_ns = next(stamps)
+            t = camera.stamp_ns
+            if t >= 100 and t % 2:
+                return None
+            return None, np.full((2, 2), t, np.float32)
+
+        def rgb():
+            t = camera.stamp_ns
+            return (t, t) if t < 100 or t % 2 else None
+
+        camera.read.side_effect = depth
+        camera.read_color.side_effect = rgb
+        colors = []
+        with patch('scanning.time.monotonic', side_effect=[0, 1, 11, 12]+[13]*31), \
+                patch('scanning.clearance', return_value=.3):
+            image, result, *_ = scanning.capture_worktable(camera, motion, 1, target, {}, .4, colors=colors)
+        self.assertEqual(colors, list(range(101, 130, 2)))
+        self.assertEqual(image, 129)
+        np.testing.assert_array_equal(result, 114)
+        motion.execute_checked.assert_not_called()
+
+    def test_no_retry_after_stop_or_scene_change(self):
+        motion = Mock()
+        for stopped, error in [(True, scanning.WorktableTimeout('timeout')),
+                               (False, ValueError('물체 높이가 변경됐습니다.'))]:
+            motion.stop.is_set.return_value = stopped
+            with patch('scanning.worktable_burst', side_effect=error) as burst, self.assertRaises(ValueError):
+                scanning.capture_worktable(None, motion, 1, None, {}, .4)
+            burst.assert_called_once()
 
     def test_no_stale_fallback(self):
         with TemporaryDirectory() as tmp, patch.object(reconstruction, 'RESULTS', Path(tmp)):

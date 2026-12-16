@@ -73,10 +73,23 @@ class Camera:
         # Display the latest synchronized color without consuming the capture queue.
         return self.color_image(self.preview_rgb)
 
-    def read(self, *, latest=False):
+    def read(self, *, latest=False, after_ns=None):
+        if after_ns is not None:
+            # Reject pre-arrival RGB as well as pre-arrival depth, before decoding.
+            for _ in range(len(self.queue)):
+                rgb, depth, info = self.queue.popleft()
+                if all(m.header.stamp.sec*10**9 + m.header.stamp.nanosec >= after_ns
+                       for m in (rgb, depth) if m is not None):
+                    break
+            else:
+                return None
+            return self._decode(rgb, depth, info)
         if not self.queue:
             return None
         rgb, depth, info = self.queue.pop() if latest else self.queue.popleft()
+        return self._decode(rgb, depth, info)
+
+    def _decode(self, rgb, depth, info):
         self.stamp_ns = depth.header.stamp.sec*10**9 + depth.header.stamp.nanosec
         shape = (depth.height, depth.width)
         messages = (depth, info) if self.depth_only else (rgb, depth, info)
@@ -104,3 +117,28 @@ class Camera:
             z *= .001
         z[~np.isfinite(z) | (z < .08) | (z > 3)] = 0
         return frame, z
+
+
+class WorktableScanCamera(Camera):
+    """Independent color and registered depth streams for the stationary table."""
+    def __init__(self, node):
+        super().__init__(node, depth_only=True, queue_size=DEPTH_FRAMES)
+        self.rgb_queue = deque(maxlen=DEPTH_FRAMES)
+        node.create_subscription(Image, '/camera/worktable/color/image_raw',
+                                 self.receive_color, qos_profile_sensor_data)
+        self.latest_color = None
+
+    def receive_color(self, msg):
+        self.latest_color = msg
+        self.rgb_queue.append(msg)
+
+    def preview(self):
+        return self.color_image(self.latest_color)
+
+    def read_color(self):
+        if not self.rgb_queue:
+            return None
+        msg = self.rgb_queue.popleft()
+        if msg.header.frame_id != self.frame_id or (msg.height, msg.width) != tuple(self.signature['shape']):
+            raise ValueError('작업대 RGB와 정렬 깊이의 크기 또는 좌표계가 다릅니다.')
+        return msg.header.stamp.sec*10**9 + msg.header.stamp.nanosec, self.color_image(msg)

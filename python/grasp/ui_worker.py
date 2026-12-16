@@ -87,6 +87,8 @@ def render(folder, output):
     groups = rec.reconstruct(folder, on_planning=lambda: event('stage', 3))
     if len(groups) != 4:
         raise ValueError('촬영 미완료. 5개 시점이 필요합니다.')
+    shutil.copyfile(folder/'labels.json', output/'labels.json')
+    event('labels', 'labels.json')
     groups[2][0].paint_uniform_color([.64, .77, .85])
     layers = [item for group in groups for item in group]
     bounds = (np.min([item.get_min_bound() for item in layers], axis=0),
@@ -135,61 +137,9 @@ def render(folder, output):
         viewer.destroy_window()
 
 
-def plan_home(m, camera, pub, config, start, target):
-    import numpy as np
-    import scanning as sc
-    from pick_one import require, segment
-    from tilt_geometry import clearance, parts
-    from tilt_rviz import flange
-
-    fk = m.node.create_client(sc.GetPositionFK, '/compute_fk')
-    require(all(c.wait_for_service(timeout_sec=4.) for c in (m.plan, fk)), 'MoveIt 서비스 없음')
-    req = sc.scan_request(start, target, slow=True)
-    for c in req.motion_plan_request.goal_constraints[0].joint_constraints:
-        c.tolerance_above = c.tolerance_below = .0002
-    res = m.wait(m.plan.call_async(req), 10.).motion_plan_response
-    require(res.error_code.val == 1, '정면 경로 계획 실패')
-    jt = res.trajectory.joint_trajectory
-    require(sorted(jt.joint_names) == sorted(sc.JOINTS) and len(jt.points) >= 2
-            and not res.trajectory.multi_dof_joint_trajectory.points, '관절 경로 오류')
-    q = np.array([p.positions for p in jt.points])[:, [jt.joint_names.index(n) for n in sc.JOINTS]]
-    require(np.max(abs(q[-1]-target)) < .001 and np.max(abs(q[0]-start)) < .001
-            and np.all(q >= np.minimum(start, target)-.017)
-            and np.all(q <= np.maximum(start, target)+.017)
-            and np.max(abs(np.diff(q, axis=0))) < .04, '정면 경로 이탈')
-    pieces = list(parts(0))
-
-    def verify():
-        frames = []
-        clock = m.node.get_clock()
-        stamp = clock.now().nanoseconds
-        limit = time.monotonic()+5
-        while len(frames) < sc.DEPTH_FRAMES:
-            require(time.monotonic() < limit and not m.stop.is_set(), '작업대 깊이 수집 중단')
-            pair = camera.read()
-            if pair is None or camera.stamp_ns <= stamp:
-                time.sleep(.01)
-                continue
-            stamp = camera.stamp_ns
-            frames.append(pair[1])
-        require(abs(clock.now().nanoseconds-stamp) < 500000000, '작업대 깊이 수신 지연')
-        pts, objs = segment(camera, sc.median_depth(frames), config)
-        obs = np.vstack([np.empty((0, 3)), *(pts[o.pixels] for o in objs)])*1000
-        minimum = max(.32, max([0]+[np.percentile(pts[o.pixels][:, 2], 99) for o in objs])+.26)+.005
-        sc.check_height(m, fk, q, minimum)
-        gaps = [clearance(flange(row), np.array(config['plane']), obs, pieces) for row in q]
-        require(np.min(gaps) >= 10, '정면 복귀 여유 부족')
-
-    verify()
-    display = sc.DisplayTrajectory()
-    display.trajectory_start.joint_state.name = sc.JOINTS
-    display.trajectory_start.joint_state.position = start.tolist()
-    display.trajectory.append(res.trajectory)
-    pub.publish(display)
-    return res.trajectory, verify
-
-
 def return_home(control):
+    from front_return import plan_home
+    from rviz_preview import RvizPreview
     import numpy as np
     import scanning as sc
     from pick_one import (RemoteCmdInterface, command, opening, gripper_state,
@@ -202,7 +152,7 @@ def return_home(control):
     motion = sc.ScanReplay(node, fb)
     motion.stop = control.stop
     fixed = sc.Camera(node, depth_only=True, queue_size=sc.DEPTH_FRAMES)
-    pub = node.create_publisher(sc.DisplayTrajectory, '/display_planned_path', 1)
+    pub = RvizPreview(node, motion.stop)
     client = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
     worker = Thread(target=sc.rclpy.spin, args=(node,), daemon=True)
     worker.start()
@@ -221,12 +171,12 @@ def return_home(control):
         start = motion.measured()
 
         def ready():
+            pub.wait_connected()
             def send(txt):
                 return command(motion, client, txt)
             require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
             require(np.max(abs(motion.measured()-start)) < .001, '시작 자세 변경')
             pose_check(fb.at_rest(node.get_clock().now().nanoseconds)[0], flange(start))
-            require(pub.get_subscription_count() > 0, 'RViz 경로 표시를 켜주세요.')
 
         ready()
         if np.max(abs(start-target)) < .0005:
@@ -253,7 +203,7 @@ def run_scan(control):
     import scanning as sc
     sc.rclpy.init(args=[])
     node = sc.rclpy.create_node('worktable_scan')
-    feedback = sc.FlangeFeedback(node.get_clock(), use_rpc=True)
+    feedback = sc.FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
     try:
         return sc.run(node, feedback, control=control)
     finally:
@@ -268,6 +218,11 @@ def review_copy(folder, output):
     with tempfile.TemporaryDirectory() as temp:
         for filename in ['workspace.json', *(name+'.npz' for name in rec.VIEWS)]:
             shutil.copyfile(folder/filename, Path(temp)/filename)
+        from label_retry import POSES, view_names
+        for name in (view for side in POSES for view in view_names(side)):
+            extra = folder/f'{name}.npz'
+            if extra.is_file():
+                shutil.copyfile(extra, Path(temp)/extra.name)
         render(Path(temp), output)
 
 

@@ -7,8 +7,8 @@ from threading import Thread
 import cv2
 import numpy as np
 import rclpy
+from rviz_preview import RvizPreview
 from fairino_msgs.srv import RemoteCmdInterface
-from moveit_msgs.msg import DisplayTrajectory
 from scipy.spatial import ConvexHull, cKDTree
 
 from camera import Camera, DEPTH_FRAMES, median_depth
@@ -318,7 +318,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
     node = rclpy.create_node('ag95_tilt_execute')
     feedback = motion = worker = None
     try:
-        pub = node.create_publisher(DisplayTrajectory, '/display_planned_path', 1)
+        pub = RvizPreview(node, stop)
         plans, displays, entries = {}, [], {}
         # Wrist cross-validation needs the saved front viewpoint for every pick.
         linked = batch and not live_check and len(order) > 1

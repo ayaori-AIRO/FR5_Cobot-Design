@@ -6,12 +6,13 @@ import sys
 import tempfile
 import time
 
+from label_panel import LiveLabels, LabelPanel, Badges
 from PyQt5.QtCore import Qt, QProcess, QThread, QTimer, QSize
 from PyQt5.QtGui import QImage, QPixmap, QIcon, QPainter
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (QApplication, QLabel, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QPushButton, QTabWidget, QTabBar, QComboBox,
-                             QMessageBox, QProgressBar, QPlainTextEdit, QSizePolicy)
+                             QMessageBox, QCheckBox, QProgressBar, QPlainTextEdit, QSizePolicy)
 
 HERE = Path(__file__).resolve().parent
 ACTIONS = {'home': '정면 복귀', 'scan': 'SCAN', 'execute': 'EXECUTE'}
@@ -33,7 +34,7 @@ QPushButton:hover, QTabBar::tab:hover {border-color:#67eed3;}
 QPushButton:disabled {color:#78818b; background:#191d23; border-color:#2a3038;}
 QPushButton#stop {color:#ffad95; border-color:#ad685e;}
 QTabBar::tab {margin-right:4px; font-size:17px;}
-QTabWidget QTabBar::tab {font-size:21px; min-width:175px; padding:11px; border-bottom-left-radius:0; border-bottom-right-radius:0;}
+QTabBar#primary::tab {font-size:21px; min-width:175px; padding:11px; border-bottom-left-radius:0; border-bottom-right-radius:0;}
 QTabBar::tab:selected {background:#66f4d3; color:#061715;}
 QTabWidget::pane {border:0; border-top:1px solid #515960; padding-top:12px;}
 #pane {background:#191f26; color:#98a9ba; border-radius:6px;}
@@ -58,28 +59,87 @@ class Feeds(QThread):
     def __init__(self):
         super().__init__()
         self.frames = {}
+        self.labels = LiveLabels(self.frames)
+        self.compressed = {}
+        self.last_stamp = {}
+        self.recovered = {}
         self.error = ''
 
+    def publish_image(self, index, msg, image, compressed):
+        # Compare sensor timestamps across both transports. Delayed JPEG
+        # retransmissions must not replace a newer raw image.
+        now = time.monotonic()
+        stamp = msg.header.stamp
+        ns = stamp.sec*10**9 + stamp.nanosec
+        if ns and ns <= self.last_stamp.get(index, -1):
+            return
+        if ns:
+            self.last_stamp[index] = ns
+        if compressed:
+            if now-self.compressed.get(index, -10) > .15:
+                self.recovered[index] = now
+            self.compressed[index] = now
+        self.frames[index] = now, image
+
+    def receive_compressed(self, index, msg):
+        img = QImage.fromData(bytes(msg.data))
+        if not img.isNull():
+            self.publish_image(index, msg, img.convertToFormat(QImage.Format_RGB888), True)
+
     def receive(self, index, msg):
+        if time.monotonic()-self.compressed.get(index, -10) < .15:
+            return
         if msg.encoding not in ('rgb8', 'bgr8') or len(msg.data) < msg.step*msg.height:
             return
         img = QImage(bytes(msg.data), msg.width, msg.height, msg.step, QImage.Format_RGB888).copy()
-        self.frames[index] = (time.monotonic(), img if msg.encoding == 'rgb8' else img.rgbSwapped())
+        self.publish_image(index, msg, img if msg.encoding == 'rgb8' else img.rgbSwapped(), False)
 
     def run(self):
         try:
             import rclpy
-            from rclpy.qos import qos_profile_sensor_data
-            from sensor_msgs.msg import Image
+            from rclpy.qos import QoSProfile, ReliabilityPolicy
+            from sensor_msgs.msg import Image, CompressedImage
             rclpy.init(args=[])
             node = rclpy.create_node('fr5_ui_live')
             try:
-                for i, name in enumerate(('worktable', 'wrist')):
-                    node.create_subscription(Image, f'/camera/{name}/color/image_raw',
-                                             lambda msg, i=i: self.receive(i, msg), qos_profile_sensor_data)
+                topics = ['/camera/'+name+'/color/image_raw' for name in ('worktable', 'wrist')]
+                raw, compressed = {}, {}
+                latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+                started = time.monotonic()
+                next_check = started
+                self.labels.start()
                 while rclpy.ok() and not self.isInterruptionRequested():
-                    rclpy.spin_once(node, timeout_sec=.1)
+                    now = time.monotonic()
+                    if now >= next_check:
+                        next_check = now + 2.
+                        for i, topic in enumerate(topics):
+                            jpeg = topic+'/compressed'
+                            pubs = node.get_publishers_info_by_topic(jpeg)
+                            if not pubs and i in compressed:
+                                continue
+                            reliable = pubs and all(p.qos_profile.reliability == ReliabilityPolicy.RELIABLE
+                                                    for p in pubs)
+                            policy = ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT
+                            if i in compressed:
+                                old, sub = compressed[i]
+                                if old == policy:
+                                    continue
+                                node.destroy_subscription(sub)
+                            compressed[i] = policy, node.create_subscription(
+                                CompressedImage, jpeg, lambda msg, i=i: self.receive_compressed(i, msg),
+                                QoSProfile(depth=1, reliability=policy))
+                    rclpy.spin_once(node, timeout_sec=.04)
+                    now = time.monotonic()
+                    for i, topic in enumerate(topics):
+                        age = now-self.compressed.get(i, started)
+                        if age >= .15 and i not in raw:
+                            raw[i] = node.create_subscription(Image, topic,
+                                lambda msg, i=i: self.receive(i, msg), latest)
+                        elif i in raw and age < .1 and now-self.recovered.get(i, now) >= 1.:
+                            node.destroy_subscription(raw.pop(i))
             finally:
+                self.labels.requestInterruption()
+                self.labels.wait()
                 node.destroy_node()
                 rclpy.try_shutdown()
         except Exception as exc:
@@ -94,7 +154,8 @@ class Pane(QLabel):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.picture = None
         if title:
-            tag = QLabel(title, self)
+            self.title = title
+            self.tag = tag = QLabel(title, self)
             tag.setObjectName('tag')
             tag.adjustSize()
             tag.move(12, 12)
@@ -125,6 +186,7 @@ class Console(QMainWindow):
         self.output = None
         self.ready = False
         self.feeds = Feeds()
+        self.last_live = {}
         root = QWidget()
         root.setObjectName('root')
         self.setCentralWidget(root)
@@ -181,6 +243,7 @@ class Console(QMainWindow):
         main.setContentsMargins(12, 12, 20, 0)
         body.addLayout(main, 1)
         self.tabs = QTabWidget()
+        self.tabs.tabBar().setObjectName("primary")
         main.addWidget(self.tabs, 1)
         live = QWidget()
         cameras = QHBoxLayout(live)
@@ -190,18 +253,24 @@ class Console(QMainWindow):
         for pane in self.panes:
             cameras.addWidget(pane, 1)
             pane.display()
+        self.live_status = QLabel('라벨 검사 준비 중')
+        self.live_status.setStyleSheet('color:#a7bbc9; font-size:14px;')
         self.tabs.addTab(live, '라이브 화면')
         results = QWidget()
         layout = QVBoxLayout(results)
         layout.setContentsMargins(0, 0, 0, 0)
         self.sub = QTabBar()
-        for name in ('시점별', 'RGB 점군', '메시', '파지점', '간섭 확인'):
+        for name in ('시점별', 'RGB 점군', '메시', '파지점', '간섭 확인', '라벨 검사'):
             self.sub.addTab(name)
         layout.addWidget(self.sub)
         self.selector = QComboBox()
         layout.addWidget(self.selector)
+        area = QHBoxLayout()
+        layout.addLayout(area, 1)
+        self.panel = LabelPanel()
+        self.panel.hide()
         self.picture = Pane()
-        layout.addWidget(self.picture, 1)
+        area.addWidget(self.picture, 1)
         self.viewport = None
         if QApplication.platformName() not in ('minimal', 'offscreen'):
             try:
@@ -210,17 +279,23 @@ class Console(QMainWindow):
                 self.picture.setToolTip('3D 조작에는 PyOpenGL이 필요합니다.')
             else:
                 self.viewport = SceneView()
-                layout.addWidget(self.viewport, 1)
+                area.addWidget(self.viewport, 1)
+                self.viewport.badges = Badges(self.viewport, self.panel)
                 self.viewport.hide()
                 self.tools = QWidget()
                 tools = QHBoxLayout(self.tools)
                 tools.setContentsMargins(0, 0, 0, 0)
                 tools.addWidget(QLabel('왼쪽 드래그  회전    ·    오른쪽 드래그  이동    ·    휠  확대 / 축소'), 1)
+                self.badge_toggle = QCheckBox('라벨 표시')
+                self.badge_toggle.setChecked(True)
+                self.badge_toggle.toggled.connect(self.show_result)
+                tools.addWidget(self.badge_toggle)
                 reset = QPushButton('시점 초기화  R')
                 reset.clicked.connect(self.viewport.reset)
                 tools.addWidget(reset)
                 layout.addWidget(self.tools)
                 self.tools.hide()
+        area.addWidget(self.panel)
         self.tabs.addTab(results, '3D 결과')
         self.selector.currentIndexChanged.connect(self.show_result)
         self.sub.currentChanged.connect(self.show_result)
@@ -233,6 +308,9 @@ class Console(QMainWindow):
         self.status = QLabel('정면 자세에서 SCAN을 눌러 시작하세요.')
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         footer.addWidget(self.status, 1)
+        footer.addWidget(self.live_status)
+        self.tabs.currentChanged.connect(self.change_tab)
+        self.live_status.setVisible(not self.review_only)
         toggle = QPushButton('작업 로그')
         toggle.setCheckable(True)
         footer.addWidget(toggle)
@@ -251,18 +329,47 @@ class Console(QMainWindow):
             self.feeds.start()
             self.timer = QTimer(self)
             self.timer.timeout.connect(self.refresh)
-            self.timer.start(50)
+            self.timer.start(33)
+
+    def change_tab(self, index):
+        self.last_live.clear()
+        self.feeds.labels.enabled = index == 0
+        self.live_status.setVisible(index == 0 and not self.review_only)
 
     def refresh(self):
         connected = 0
+        labels = self.feeds.labels
+        active = 0
+        now = time.monotonic()
         for i, pane in enumerate(self.panes):
             stamp, frame = self.feeds.frames.get(i, (0, None))
-            if frame is None or time.monotonic()-stamp > 1:
-                pane.display()
+            if frame is None:
+                continue
+            age = now-stamp
+            connected += age < 1
+            if self.tabs.currentIndex() != 0:
+                continue
+            previous = self.last_live.get(i)
+            self.last_live[i] = stamp
+            if previous and stamp-previous >= .2 and self.task == 'scan':
+                self.log.appendPlainText(f'{pane.title} 라이브 갱신 간격 {(stamp-previous)*1000:.0f} ms')
+            note = '' if age < .5 else f'  ·  수신 지연 {age:.1f}초 (마지막 화면)'
+            if pane.tag.text() != pane.title+note:
+                pane.tag.setText(pane.title+note)
+                pane.tag.adjustSize()
+            if age >= 3:
+                if pane.picture is not None or pane.text() != '영상 수신 중단':
+                    pane.display(message='영상 수신 중단')
+                continue
+            detected, tracks = labels.results.get(i, (0, ()))
+            if age < .5 and now-detected < 1:
+                active += 1
             else:
-                connected += 1
-                if self.tabs.currentIndex() == 0:
-                    pane.display(QPixmap.fromImage(frame))
+                tracks = ()
+            pane.display(QPixmap.fromImage(labels.overlay(frame, stamp, tracks)))
+        status = f'라벨 검사 {active}/2  ·  코드 / 유사도' if labels.initialized else '라벨 검사 준비 중'
+        self.live_status.setText('라벨 검사 오류' if labels.error else status)
+        self.live_status.setToolTip(labels.error or '일반 N · 중량 H · 취급주의 F')
         self.connection.setText(f'●  RGB 카메라   {connected}/2')
         self.connection.setStyleSheet('color:#68f3c9' if connected == 2 else 'color:#efbd7a')
         self.connection.setToolTip(self.feeds.error)
@@ -288,10 +395,20 @@ class Console(QMainWindow):
 
     def show_result(self):
         index = self.sub.currentIndex()
+        details = index == 5
+        self.panel.setVisible(details)
         self.selector.setVisible(index == 4 and self.selector.count() > 0)
         if index == 4:
             index += max(0, self.selector.currentIndex())
+        if details:
+            index = 1
         if self.viewport is not None:
+            self.badge_toggle.setVisible(not details and index < 4)
+            badges = self.viewport.badges
+            badges.compact = details
+            badges.setVisible(bool(self.panel.rows) and index < 4 and
+                              (details or self.badge_toggle.isChecked()))
+            badges.update()
             scene = Path(self.output.name)/f'{index}.npz' if self.output else None
             active = index in self.images and scene is not None and scene.is_file()
             if active:
@@ -309,6 +426,7 @@ class Console(QMainWindow):
         if self.task or (task in ACTIONS and self.review_only) or (task == 'execute' and not self.ready):
             return
         self.task = task
+        self.last_live.clear()
         self.error = ''
         self.warning = ''
         self.rendering = task == 'review'
@@ -318,6 +436,7 @@ class Console(QMainWindow):
             self.ready = False
             self.folder = ''
             self.images.clear()
+            self.panel.set_data({})
             self.selector.clear()
             self.show_result()
             self.output = tempfile.TemporaryDirectory()
@@ -383,6 +502,10 @@ class Console(QMainWindow):
                 if not image.isNull():
                     self.images[int(value)] = image
                     self.show_result()
+            elif kind == 'labels':
+                data = json.loads((Path(self.output.name)/'labels.json').read_text())
+                self.panel.set_data(data)
+                self.show_result()
             elif kind == 'object':
                 self.selector.addItem('물체 '+value)
             elif kind == 'error':
@@ -393,6 +516,8 @@ class Console(QMainWindow):
             return
         details = ('스캔 당시 물체 배치가 그대로인지 확인하세요. 실시간 배치 재검사는 꺼져 있습니다.'
                    if self.task == 'execute' else '그리퍼가 비어 있고 완전히 열려 있는지 확인하세요.')
+        if self.task == 'scan':
+            details += '\n미확인 라벨이 있으면 해당 방향으로 추가 왕복합니다(오른쪽·왼쪽 각 1회).\n직행이 어려우면 30·60 mm 위를 경유하거나 그 높이에서 촬영합니다.\n복귀 오차가 크면 촬영 정면으로 저속 미세 조정을 한 번 수행합니다.'
         box = QMessageBox(QMessageBox.Warning, ACTIONS[self.task]+' · 실물 동작',
                           details+'\nRViz 경로와 주변 사람·장애물·케이블, 비상정지 조작 가능 여부를 확인하세요.')
         yes = box.addButton('확인 후 실물 동작', QMessageBox.AcceptRole)
@@ -439,7 +564,9 @@ class Console(QMainWindow):
             self.stage(4)
             message = '복원 완료' if self.ready else '열람 전용'
             if self.warning:
-                message += ' · 정면 복귀 미확인 · 로봇 자세를 확인하세요.'
+                if '정면 복귀 미확인' not in self.warning:
+                    message += ' · 정면 복귀 미확인'
+                message += ' · ' + self.warning
             self.report(Path(self.folder).name + '  ·  ' + message)
         else:
             if task == 'execute':

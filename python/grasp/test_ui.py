@@ -28,6 +28,79 @@ class ConsoleTest(unittest.TestCase):
         self.addCleanup(self.win.deleteLater)
         return self.win
 
+    def test_delay_indication_then_disconnect_and_recover(self):
+        w = self.window()
+        img = ui.QImage(60, 40, ui.QImage.Format_RGB888)
+        img.fill(ui.Qt.white)
+        pane = w.panes[0]
+        with patch('ui.time.monotonic', return_value=10):
+            w.feeds.frames[0] = 8.7, img
+            w.refresh()
+            self.assertIsNotNone(pane.picture)
+            self.assertIn('마지막 화면', pane.tag.text())
+            w.feeds.frames[0] = 6., img
+            w.refresh()
+            self.assertIsNone(pane.picture)
+            self.assertIn('중단', pane.text())
+            w.feeds.frames[0] = 10., img
+            w.refresh()
+            self.assertIsNotNone(pane.picture)
+            self.assertEqual(pane.tag.text(), 'Worktable')
+
+    def test_raw_bridges_jpeg_gap_without_replaying_old_images(self):
+        from types import SimpleNamespace
+        feeds = ui.Feeds()
+        stamp = SimpleNamespace(sec=100, nanosec=0)
+        msg = SimpleNamespace(header=SimpleNamespace(stamp=stamp), encoding='rgb8',
+                              width=1, height=1, step=3, data=b'abc')
+        img = ui.QImage(1, 1, ui.QImage.Format_RGB888)
+        with patch('ui.time.monotonic', return_value=1.) as clock:
+            feeds.publish_image(0, msg, img, True)
+            stamp.nanosec = 100000000
+            clock.return_value = 1.1
+            feeds.receive(0, msg)
+            self.assertEqual(feeds.frames[0][0], 1.)
+            clock.return_value = 1.16
+            feeds.receive(0, msg)
+            self.assertEqual(feeds.frames[0][0], 1.16)
+            stamp.nanosec = 50000000
+            clock.return_value = 1.2
+            feeds.publish_image(0, msg, img, True)
+            self.assertEqual(feeds.frames[0][0], 1.16)
+            stamp.nanosec = 200000000
+            feeds.publish_image(0, msg, img, True)
+            self.assertEqual(feeds.frames[0][0], 1.2)
+
+    def test_live_gap_logged_once_during_scan(self):
+        w = self.window()
+        w.task = 'scan'
+        img = ui.QImage(60, 40, ui.QImage.Format_RGB888)
+        with patch('ui.time.monotonic', return_value=10):
+            for t in (9.6, 9.9, 9.9):
+                w.feeds.frames[1] = t, img
+                w.refresh()
+        self.assertEqual(w.log.toPlainText().count('Wrist 라이브 갱신 간격 300 ms'), 1)
+
+    def test_sticker_follows_latest_frame_and_expires(self):
+        import numpy as np
+        import scan_labels  # Load the detector module from the project camera directory.
+        from camera_live.label_camera import Detection
+        frame = np.zeros((90, 120, 3), np.uint8)
+        frame[40:60, 50:70] = np.random.default_rng(3).integers(0, 255, (20, 20, 3))
+        hit = Detection('N1', 0, np.float32([[50,40],[69,40],[69,59],[50,59]]), .97)
+        labels = ui.LiveLabels
+        tracks = labels.update_tracks([], 1., frame, [hit])
+        tracks = labels.update_tracks(tracks, 1.4, frame, [])
+        moved = np.roll(frame, 5, axis=1)
+        img = ui.QImage(moved.data, 120, 90, 360, ui.QImage.Format_RGB888).rgbSwapped()
+        img.setPixelColor(1, 1, ui.Qt.red)
+        annotated = labels.overlay(img, 1.5, tracks)
+        self.assertNotEqual(annotated, img)
+        self.assertEqual(annotated.pixelColor(1, 1), img.pixelColor(1, 1))
+        self.assertEqual(labels.overlay(img, 1.9, tracks), img)
+        img.fill(ui.Qt.black)
+        self.assertEqual(labels.overlay(img, 1.5, tracks), img)
+
     def test_review_never_arms(self):
         w = self.window('')
         w.folder = 'saved'
@@ -136,7 +209,7 @@ class SceneGeometryTest(unittest.TestCase):
         lines = o3d.geometry.LineSet.create_from_axis_aligned_bounding_box(cube.get_axis_aligned_bounding_box())
         cloud = o3d.geometry.PointCloud(cube.vertices).paint_uniform_color([0., 1., 0.])
         with tempfile.TemporaryDirectory() as tmp:
-            view = SimpleNamespace(path=None, update=lambda: None)
+            view = SimpleNamespace(path=None, redraw=lambda: None)
             view.reset = lambda: SceneView.reset(view)
             for i in (0, 3, 4):
                 path = Path(tmp)/f'{i}.npz'

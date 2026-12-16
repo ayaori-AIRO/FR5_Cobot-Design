@@ -13,12 +13,13 @@ import cv2
 import numpy as np
 import open3d as o3d
 import rclpy
+from rviz_preview import RvizPreview
 from geometry_msgs.msg import PoseStamped
 from moveit_msgs.msg import DisplayTrajectory
 from moveit_msgs.srv import GetPositionIK, GetPositionFK
 from scipy.spatial.transform import Rotation
 
-from camera import Camera, ROOT, DEPTH_FRAMES, median_depth
+from camera import Camera, WorktableScanCamera, ROOT, DEPTH_FRAMES, median_depth
 import workspace
 
 sys.path.insert(0, str(ROOT / "calibration/eye_in_hand"))
@@ -34,11 +35,47 @@ def feedback_gap(error):
     return str(error) in (
         "No FR5 feedback near image: FR5 feedback queries exceeded the sampling window",
         "Incomplete FR5 feedback around image",
+        "No FR5 feedback near image: No matching timestamp",
     )
 
 
 class FeedbackTimeout(ValueError):
     """No continuous, recent stationary interval within the read deadline."""
+
+
+class ImageFeedbackTimeout(ValueError):
+    """No usable stationary feedback at the timestamps of fresh camera frames."""
+
+
+class CameraTimeout(ValueError):
+    """No synchronized frame or usable depth during the stationary capture."""
+
+
+def stationary_pose(motion):
+    # Only retry a fresh read, never a trajectory or an image timestamp.
+    return retry_read(motion, lambda: motion.feedback.at_rest(
+        motion.node.get_clock().now().nanoseconds), 8.)
+
+
+def retry_read(motion, read, timeout):
+    deadline = time.monotonic() + timeout
+    warned = False
+    while not motion.stop.is_set():
+        try:
+            value = read()
+        except ValueError as exc:
+            if not feedback_gap(exc):
+                raise
+            if time.monotonic() >= deadline:
+                raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {exc}") from exc
+            if not warned:
+                print("FR5 피드백 지연 | 새 정지 상태 확인 중", flush=True)
+                warned = True
+            motion.stop.wait(.1)
+            continue
+        if not motion.stop.is_set():
+            return value
+    raise ValueError("중단 요청")
 
 
 class ReturnUnverified(ValueError):
@@ -48,26 +85,8 @@ class ReturnUnverified(ValueError):
 
 
 class ScanReplay(Replay):
-    def measured(self, *, timeout=3.):
-        # Retry only the stationary read, never a trajectory or a stale image stamp.
-        deadline = time.monotonic()+timeout
-        warned = False
-        while not self.stop.is_set():
-            try:
-                joints = super().measured()
-            except ValueError as exc:
-                if not feedback_gap(exc):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {exc}") from exc
-                if not warned:
-                    print("FR5 피드백 지연 | 새 정지 상태 확인 중", flush=True)
-                    warned = True
-                self.stop.wait(.1)
-                continue
-            if not self.stop.is_set():
-                return joints
-        raise ValueError("중단 요청")
+    def measured(self, *, timeout=8.):
+        return retry_read(self, super().measured, timeout)
 
 
 def wrist_transform():
@@ -165,7 +184,7 @@ def scan_request(start, goal, *, slow=False):
     return plan_request(start, goal, scaling=.05 if slow else .10)
 
 
-def preview(motion, client, publisher, poses, start, minimum_z, *, slow=False):
+def preview(motion, client, publisher, poses, start, minimum_z, label_scene, *, slow=False):
     if not client.wait_for_service(timeout_sec=3) or not motion.plan.wait_for_service(timeout_sec=3):
         raise ValueError("MoveIt IK 및 계획 서비스가 필요합니다.")
     fk = motion.node.create_client(GetPositionFK, "/compute_fk")
@@ -184,6 +203,9 @@ def preview(motion, client, publisher, poses, start, minimum_z, *, slow=False):
         else:
             goal = inverse_kinematics(motion, client, previous, poses[name] @ np.linalg.inv(wrist_transform()))
         request = scan_request(previous, goal, slow=slow)
+        if name == "return_front":
+            for joint in request.motion_plan_request.goal_constraints[0].joint_constraints:
+                joint.tolerance_above = joint.tolerance_below = .0002
         reply = motion.wait(motion.plan.call_async(request), 10.).motion_plan_response
         if reply.error_code.val != 1:
             raise ValueError(f"{name} 경로 계획 실패 {reply.error_code.val}")
@@ -202,25 +224,34 @@ def preview(motion, client, publisher, poses, start, minimum_z, *, slow=False):
         targets[name] = (goal, reply.trajectory)
         previous = goal
     motion.node.destroy_client(fk)
+    from label_retry import preview_routes
+    routes = preview_routes(motion, display, start, label_scene, client)
     publisher.publish(display)
     print(f"스캔 관절 속도·가속도 배율 {request.motion_plan_request.max_velocity_scaling_factor:.0%}"
-          f" | 계획 이동 시간 {travel_seconds:.1f}초 (촬영·대기 제외)", flush=True)
-    return targets
+          f" | 추가 촬영 제외 기본 이동 시간 {travel_seconds:.1f}초 (촬영·대기 제외)", flush=True)
+    return targets, routes
 
 
-def capture(camera, feedback, after, expected, stop):
+def capture(camera, feedback, after, expected, stop, *, label_view=False):
     deadline = time.monotonic()+6
+    misses = 0
+    slow_start = feedback.slow_samples if label_view else 0
     reason = "RGB 또는 정렬 깊이 수신 실패"
     while time.monotonic() < deadline:
         if stop.is_set():
             raise ValueError("중단 요청")
-        pair = camera.read()
+        # Keep frames that arrive while at_rest waits for post-image feedback.
+        # Inspect them in timestamp order instead of jumping to the newest image.
+        pair = camera.read(after_ns=after) if label_view else camera.read(latest=True)
         if pair is None or camera.stamp_ns < after:
             time.sleep(.02)
             continue
         try:
             flange, joints = feedback.at_rest(camera.stamp_ns)
         except ValueError as exc:
+            if label_view and not feedback_gap(exc):
+                raise
+            misses += 1
             reason = str(exc)
             continue
         if not np.allclose(joints, expected, atol=.01, rtol=0):
@@ -230,10 +261,18 @@ def capture(camera, feedback, after, expected, stop):
             reason = "유효 깊이 부족"
             continue
         return image, depth, flange, joints
+    if label_view and feedback_gap(reason):
+        slow = feedback.slow_samples - slow_start
+        detail = f'동기화 실패 {misses}장, FR5 40ms 초과 {slow}회'
+        if slow:
+            detail += f', 마지막 지연 {feedback.last_slow_ms:.1f}ms'
+        raise ImageFeedbackTimeout(f'{detail} | {reason}')
+    if reason in ("RGB 또는 정렬 깊이 수신 실패", "유효 깊이 부족"):
+        raise CameraTimeout(reason)
     raise ValueError(reason)
 
 
-def save_view(folder, name, camera, sample, transform):
+def save_view(folder, name, camera, sample, transform, *, colors=None):
     image, depth, flange, joints = sample
     valid = depth > 0
     xyz = camera.optical_rays[valid]*depth[valid, None]
@@ -242,7 +281,9 @@ def save_view(folder, name, camera, sample, transform):
     cloud.colors = o3d.utility.Vector3dVector(image[valid][:, ::-1]/255.)
     if not o3d.io.write_point_cloud(str(folder / f"{name}.ply"), cloud):
         raise OSError(f"{name} PLY 저장 실패")
-    np.savez_compressed(folder / f"{name}.npz", bgr=image, depth_m=depth,
+    # bgr remains the final color frame for geometry and older readers.
+    extra = {'label_bgr': np.stack(colors[:-1])} if colors else {}
+    np.savez_compressed(folder / f"{name}.npz", bgr=image, depth_m=depth, **extra,
                         stamp_ns=camera.stamp_ns, depth_frames=DEPTH_FRAMES if name == "worktable" else 1,
                         base_T_optical=transform, base_T_flange=flange,
                         joints_rad=joints, k=camera.info.k, d=camera.info.d)
@@ -259,58 +300,73 @@ def clearance(fixed, depth, config):
     return max(.32, highest + .26)
 
 
-def capture_worktable(camera, motion, after, target, config, minimum_z):
+class WorktableTimeout(ValueError):
+    """Only a missing frame window may trigger a fresh camera attempt."""
+
+
+def capture_worktable(camera, motion, after, target, config, minimum_z, *, colors=None):
     # A lost feedback interval cannot be recovered for old frame timestamps.
     for attempt in range(2):
         try:
-            return worktable_burst(camera, motion, after, target, config, minimum_z)
+            return worktable_burst(camera, motion, after, target, config, minimum_z, colors=colors)
         except ValueError as exc:
-            if attempt or not feedback_gap(exc) or motion.stop.is_set():
+            if attempt or motion.stop.is_set() or not (isinstance(exc, WorktableTimeout) or feedback_gap(exc)):
                 raise
-            print("FR5 피드백 지연 | 작업대 영상 15장 새로 수집", flush=True)
+            print(f"{exc} | 정지 상태에서 작업대 새 영상 재수집 1/1", flush=True)
             after = motion.node.get_clock().now().nanoseconds
 
 
-def worktable_burst(camera, motion, after, target, config, minimum_z):
-    image, depth, _, _ = capture(camera, motion.feedback, after, target, motion.stop)
-    first = stamp = camera.stamp_ns
-    samples = deque([(stamp, depth)])
-    deadline = time.monotonic()+10
+def worktable_burst(camera, motion, after, target, config, minimum_z, *, colors=None):
     clock = motion.node.get_clock()
-    expired = 0
-    print(f"작업대 깊이 수집 중 | 2초 이내 {DEPTH_FRAMES}장", flush=True)
-    while len(samples) < DEPTH_FRAMES:
+    deadline = time.monotonic()+10
+    samples, images = deque(maxlen=DEPTH_FRAMES), deque(maxlen=DEPTH_FRAMES)
+    first = None
+    last_depth = last_color = after-1
+    print(f"작업대 독립 수집 | 깊이 2초 이내 {DEPTH_FRAMES}장 · RGB {DEPTH_FRAMES}장", flush=True)
+    while True:
         if motion.stop.is_set():
             raise ValueError("중단 요청")
         if time.monotonic() >= deadline:
-            cutoff = clock.now().nanoseconds-2_000_000_000
-            recent = sum(t >= cutoff for t, _ in samples)
-            expired += len(samples)-recent
-            raise ValueError(f"작업대 깊이 수집 시간 초과 | 최근 2초 {recent}/{DEPTH_FRAMES}장, "
-                             f"만료 {expired}장. 작업대 RGB와 정렬 깊이 수신을 확인하세요.")
+            now = clock.now().nanoseconds
+            recent = sum(t >= now-2_000_000_000 for t, _ in samples)
+            raise WorktableTimeout(f"작업대 수집 시간 초과 | 최근 2초 깊이 {recent}/{DEPTH_FRAMES}장, "
+                                   f"RGB {len(images)}/{DEPTH_FRAMES}장 (최신 영상 필요)")
         pair = camera.read()
-        if pair is None or camera.stamp_ns <= stamp:
+        color = camera.read_color()
+        now = clock.now().nanoseconds
+        if color is not None and color[0] > last_color:
+            last_color = color[0]
+            if last_color > now+500_000_000:
+                raise ValueError("작업대 RGB 시간 불일치")
+            if now-last_color < 500_000_000:
+                images.append(color)
+        if pair is not None and camera.stamp_ns > last_depth:
+            last_depth = camera.stamp_ns
+            if last_depth > now+500_000_000:
+                raise ValueError("작업대 깊이 시간 불일치")
+            depth = pair[1]
+            if now-last_depth < 500_000_000 and np.count_nonzero(depth) >= depth.size*.1:
+                if first is None:
+                    first = last_depth
+                    _, initial = motion.feedback.at_rest(first)
+                    if not np.allclose(initial, target, atol=.01, rtol=0):
+                        raise ValueError("작업대 촬영 자세가 계획과 다릅니다.")
+                samples.append((last_depth, depth))
+        if (len(samples) == len(images) == DEPTH_FRAMES
+                and max(now, samples[-1][0])-samples[0][0] <= 2_000_000_000
+                and now-min(samples[-1][0], images[-1][0]) < 500_000_000):
+            break
+        if pair is None and color is None:
             time.sleep(.005)
-            continue
-        stamp = camera.stamp_ns
-        age = clock.now().nanoseconds-stamp
-        if age < -500_000_000:
-            raise ValueError("작업대 영상 시간 불일치")
-        image, depth = pair
-        if age >= 500_000_000 or np.count_nonzero(depth) < depth.size*.1:
-            continue
-        while samples and stamp-samples[0][0] > 2_000_000_000:
-            samples.popleft()
-            expired += 1
-            if expired == 1:
-                print("작업대 깊이 수신 지연 | 정지 상태에서 최신 영상 수집 중", flush=True)
-        samples.append((stamp, depth))
+    stamp = samples[-1][0]
+    image = images[-1][1]
+    print(f"작업대 수집 완료 | 깊이 {len(samples)}장 · RGB {len(images)}장", flush=True)
     if samples[0][0] != first:
         _, initial = motion.feedback.at_rest(samples[0][0])
         if not np.allclose(initial, target, atol=.01, rtol=0):
             raise ValueError("작업대 촬영 중 자세 변경")
     frames = [sample for _, sample in samples]
-    flange, joints = motion.feedback.at_rest(stamp)
+    flange, joints = motion.feedback.at_rest(max(stamp, images[-1][0]))
     if not np.allclose(joints, target, atol=.01, rtol=0):
         raise ValueError("작업대 촬영 중 자세 변경")
     filtered = median_depth(frames)
@@ -318,16 +374,45 @@ def worktable_burst(camera, motion, after, target, config, minimum_z):
     for sample in (frames[0], frames[-1], filtered):
         if clearance(camera, sample, config) > minimum_z:
             raise ValueError("물체 높이가 변경됐습니다. 다시 계획하세요.")
+    if colors is not None:
+        colors[:] = [color for _, color in images]
     return image, filtered, flange, joints
 
 
-def scan(motion, fixed, wrist, plans, config, minimum_z):
+def verify_return(motion, front, realign):
+    from pick_one import pose_check, pose_error, require
+
+    for attempt in range(2):
+        joints = motion.measured(timeout=8.)
+        require(front is not None, "정면 촬영값 누락")
+        target_pose, target = front
+        pose, current = stationary_pose(motion)
+        require(not motion.stop.is_set(), '중단 요청')
+        require(np.max(abs(current-joints)) < .001, '정면 확인 중 자세 변경')
+        distance, angle = pose_error(pose, target_pose)
+        delta = np.max(abs(current-target))
+        print(f'촬영 정면 대비 오차 | {distance*1000:.2f} mm, {np.degrees(angle):.3f}°, '
+              f'최대 관절 차이 {delta:.5f} rad', flush=True)
+        require(delta < .01 and distance <= .006 and angle <= .02,
+                '정면 미세 조정 범위 초과')
+        if not attempt and realign and (distance > .0025 or angle > .012 or delta > .005):
+            print('촬영 정면으로 저속 미세 조정 계획 중 (1회)', flush=True)
+            realign(current, target)
+            time.sleep(.8)
+            continue
+        pose_check(pose, target_pose)
+        require(delta <= .005, '정면 복귀 후 관절값을 확인하세요.')
+        return
+
+
+def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None):
     started = time.monotonic()
     results = HERE / "result"
     results.mkdir(exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix="scan_", dir=results))
     print(folder, flush=True)
     (folder / "workspace.json").write_text(json.dumps(config, indent=2))
+    captured_front = None
     for name, (target, trajectory) in plans.items():
         if motion.stop.is_set():
             raise ValueError("중단 요청")
@@ -338,24 +423,27 @@ def scan(motion, fixed, wrist, plans, config, minimum_z):
             time.sleep(.4)
             if name == "return_front":
                 print("촬영 완료 | 정면 도착 확인 중", flush=True)
-                if not np.allclose(motion.measured(timeout=8.), target, atol=.005, rtol=0):
-                    raise ValueError("정면 복귀 후 관절값을 확인하세요.")
-        except FeedbackTimeout as exc:
+                verify_return(motion, captured_front, realign)
+        except (ValueError, TimeoutError, RuntimeError) as exc:
             if name != "return_front" or motion.stop.is_set():
                 raise
             # The timeout may be before dispatch or after arrival. Never resend.
             raise ReturnUnverified(folder, exc) from exc
         if name == "return_front":
-            print(f"5개 시점 저장 및 정면 복귀 완료. 총 {time.monotonic()-started:.1f}초", flush=True)
+            print(f"기본 5개 시점 저장 및 정면 복귀 완료. 기본 촬영 {time.monotonic()-started:.1f}초", flush=True)
             return folder
         after = motion.node.get_clock().now().nanoseconds
         if name == "front":
-            fixed_frame = capture_worktable(fixed, motion, after, target, config, minimum_z)
-            save_view(folder, "worktable", fixed, fixed_frame, fixed.transform)
+            colors = []
+            fixed_frame = capture_worktable(fixed, motion, after, target, config, minimum_z, colors=colors)
+            save_view(folder, "worktable", fixed, fixed_frame, fixed.transform, colors=colors)
+            del colors
         if name.startswith("via"):
             continue
         after = motion.node.get_clock().now().nanoseconds
         sample = capture(wrist, motion.feedback, after, target, motion.stop)
+        if name == "front":
+            captured_front = sample[2], sample[3]
         save_view(folder, name, wrist, sample, sample[2] @ wrist_transform())
 
 
@@ -368,9 +456,9 @@ def run(node, feedback, *, slow=False, control=None):
         motion.stop = control.stop
     gripper = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
     client = node.create_client(GetPositionIK, "/compute_ik")
-    pub = node.create_publisher(DisplayTrajectory, "/display_planned_path", 1)
-    fixed = Camera(node, queue_size=DEPTH_FRAMES)
-    wrist = Camera(node, "wrist")
+    pub = RvizPreview(node, motion.stop)
+    fixed = WorktableScanCamera(node)
+    wrist = Camera(node, "wrist", queue_size=16)
     worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
     worker.start()
     title = "FR5 Scan | P preview | A move and capture | Q stop"
@@ -383,7 +471,7 @@ def run(node, feedback, *, slow=False, control=None):
         front = np.array(reference["base_T_flange"]) @ wrist_transform()
         fixed_frame = wrist_frame = None
         deadline = time.monotonic()+8
-        while fixed_frame is None or wrist_frame is None:
+        while fixed_frame is None or wrist_frame is None or fixed.latest_color is None:
             if time.monotonic() > deadline:
                 raise ValueError("worktable 및 wrist 정렬 깊이 입력을 확인하세요.")
             fixed_frame = fixed.read() or fixed_frame
@@ -395,13 +483,13 @@ def run(node, feedback, *, slow=False, control=None):
         poses = viewpoints(front, np.array(config["vertices_m"]))
 
         def ready(initial):
+            pub.wait_connected()
             def send(txt):
                 return command(motion, gripper, txt)
             require(gripper.wait_for_service(timeout_sec=4.), '그리퍼 서비스 없음')
             require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
             require(np.max(abs(motion.measured()-initial)) < .001, '시작 자세 변경')
-            pose_check(feedback.at_rest(node.get_clock().now().nanoseconds)[0], flange(initial))
-            require(pub.get_subscription_count() > 0, 'RViz 경로 표시를 켜주세요.')
+            pose_check(stationary_pose(motion)[0], flange(initial))
 
         def prepare():
             initial = motion.measured()
@@ -411,12 +499,38 @@ def run(node, feedback, *, slow=False, control=None):
             require(frame is not None and abs(node.get_clock().now().nanoseconds-fixed.stamp_ns)
                     <= 500_000_000, '최신 작업대 깊이 영상이 필요합니다.')
             minimum = clearance(fixed, frame[1], config) + .005
-            path = preview(motion, client, pub, poses, start, minimum, slow=slow)
-            return initial, path, minimum
+            from label_clearance import LabelScene
+            from segmentation import segment
+            scene = LabelScene(*segment(fixed, frame[1], config), config['plane'])
+            path, routes = preview(motion, client, pub, poses, initial, minimum, scene, slow=slow)
+            return initial, path, minimum, routes
 
-        def capture_plan(initial, path, minimum):
+        def capture_plan(initial, path, minimum, routes):
             ready(initial)
-            return scan(motion, fixed, wrist, path, config, minimum)
+
+            def realign(current, target):
+                from front_return import plan_home
+                ready(current)
+                trajectory, verify = plan_home(motion, fixed, pub, config, current, target, fine=True)
+                verify()
+                ready(current)
+                motion.execute_checked(trajectory)
+
+            from label_retry import revisit
+            folder = scan(motion, fixed, wrist, path, config, minimum, realign=realign)
+            try:
+                revisit(folder, config, motion, wrist, routes, ready, realign)
+            except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+                if motion.stop.is_set():
+                    raise
+                message = f'라벨 재촬영 중단 | {exc}'
+                print(message, flush=True)
+                try:
+                    (folder/'label_error.txt').write_text(message)
+                except OSError:
+                    pass
+                raise ReturnUnverified(folder, message) from exc
+            return folder
 
         if control is not None:
             plans = prepare()
@@ -439,7 +553,7 @@ def run(node, feedback, *, slow=False, control=None):
                 plans = None
                 try:
                     plans = prepare()
-                    print("RViz 경로 확인 후 A를 누르면 로봇이 움직입니다.", flush=True)
+                    print("라벨 미확인 시 좌우 추가 왕복을 포함합니다. RViz 확인 후 A로 이동합니다. 복귀 오차가 크면 저속 미세 조정 1회 포함.", flush=True)
                 except (ValueError, TimeoutError) as error:
                     print(error, flush=True)
             elif key in (ord("a"), ord("A")) and plans:
@@ -460,7 +574,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     rclpy.init()
     node = rclpy.create_node("worktable_scan")
-    feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
+    feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
     try:
         if args.record_front:
             time.sleep(.8)

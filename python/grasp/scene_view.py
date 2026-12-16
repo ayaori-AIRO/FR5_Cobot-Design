@@ -18,6 +18,7 @@ class SceneView(QOpenGLWidget):
         self.setFocusPolicy(Qt.StrongFocus)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setCursor(Qt.OpenHandCursor)
+        self.badges = None
         self.clear()
 
     def clear(self):
@@ -38,7 +39,7 @@ class SceneView(QOpenGLWidget):
         self.path = path
         self.drag = None
         if shared:
-            self.update()
+            self.redraw()
         else:
             self.reset()
 
@@ -47,7 +48,30 @@ class SceneView(QOpenGLWidget):
         self.pitch = math.atan2(.65, math.hypot(1., .25))
         self.zoom = 1.
         self.pan = np.zeros(2)
+        self.redraw()
+
+    def redraw(self):
         self.update()
+        if self.badges is not None:
+            self.badges.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.badges is not None:
+            self.badges.setGeometry(self.rect())
+
+    def half_height(self):
+        aspect = self.width()/max(1, self.height())
+        return float(self.data['radius'])*1.08/(max(.01, min(aspect, 1.55))*self.zoom)
+
+    def project(self, xyz):
+        # Same Z and X rotations and orthographic scale as paintGL.
+        x, y, z = np.asarray(xyz)-self.data['center']
+        u = -math.sin(self.yaw)*x + math.cos(self.yaw)*y
+        v = math.cos(self.pitch)*z - math.sin(self.pitch)*(math.cos(self.yaw)*x + math.sin(self.yaw)*y)
+        scale = self.height()/(2*self.half_height())
+        return (round(self.width()/2 + self.pan[0] + u*scale),
+                round(self.height()/2 - self.pan[1] - v*scale))
 
     def initializeGL(self):
         GL.glClearColor(.10, .12, .15, 1.)
@@ -64,7 +88,7 @@ class SceneView(QOpenGLWidget):
             return
         aspect = self.width()/max(1, self.height())
         radius = float(self.data['radius'])
-        half = radius * 1.08 / (max(.01, min(aspect, 1.55)) * self.zoom)
+        half = self.half_height()
         GL.glMatrixMode(GL.GL_PROJECTION)
         GL.glLoadIdentity()
         GL.glOrtho(-half*aspect, half*aspect, -half, half, -2*radius, 2*radius)
@@ -114,7 +138,7 @@ class SceneView(QOpenGLWidget):
         else:
             self.yaw -= delta.x()*.007
             self.pitch += delta.y()*.007
-        self.update()
+        self.redraw()
 
     def wheelEvent(self, event):
         steps = event.angleDelta().y()/120
@@ -122,7 +146,7 @@ class SceneView(QOpenGLWidget):
         cursor = np.array([event.x()-self.width()/2, self.height()/2-event.y()])
         self.pan = cursor + (self.pan-cursor)*(new/self.zoom)
         self.zoom = new
-        self.update()
+        self.redraw()
         event.accept()
 
     def mouseDoubleClickEvent(self, event):

@@ -404,16 +404,16 @@ class WorktableDepthTest(unittest.TestCase):
         motion.feedback.at_rest.return_value = np.eye(4), target
         camera.stamp_ns = 1
         motion.node.get_clock.return_value.now.return_value.nanoseconds = 15
-        stamps = iter([1, *range(2, 16)])
+        stamps = iter([1, 1, *range(2, 16)])
 
         def read():
             camera.stamp_ns = next(stamps)
             return None, np.full((2, 2), camera.stamp_ns, dtype=np.float32)
 
         camera.read.side_effect = read
-        sample = (None, np.ones((2, 2)), np.eye(4), target)
-        with patch('scanning.capture', return_value=sample), patch('scanning.clearance', return_value=.3) as clear:
+        camera.read_color.side_effect = lambda: (camera.stamp_ns, camera.stamp_ns)
+        with patch('scanning.clearance', return_value=.3) as clear:
             _, depth, *_ = capture_worktable(camera, motion, 0, target, {}, .4)
         np.testing.assert_array_equal(depth, np.full((2, 2), 8.))
         self.assertEqual(clear.call_count, 3)
-        motion.feedback.at_rest.assert_called_once_with(15)
+        self.assertEqual([c.args[0] for c in motion.feedback.at_rest.call_args_list], [1, 15])

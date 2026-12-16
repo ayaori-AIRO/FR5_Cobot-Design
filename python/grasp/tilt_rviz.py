@@ -6,6 +6,7 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 import rclpy
+from rviz_preview import RvizPreview
 from moveit_msgs.msg import DisplayTrajectory
 from moveit_msgs.srv import GetCartesianPath, GetPositionFK
 from scipy.spatial import ConvexHull
@@ -172,7 +173,6 @@ def publish_paths(pub, displays):
     combined.trajectory_start = displays[0].trajectory_start
     for display in displays:
         combined.trajectory.extend(display.trajectory)
-    require(pub.get_subscription_count() > 0, 'RViz Planned Path 구독을 확인하세요.')
     pub.publish(combined)
     time.sleep(.5)
     print('저장 자세 기준 50 mm 상승·제자리 놓기·정면 복귀 미리보기 전송 완료')
@@ -192,7 +192,7 @@ def preview(folder, choices, plane, payload):
     rclpy.init()
     node = rclpy.create_node('hex_tilt_display_only')
     try:
-        pub = node.create_publisher(DisplayTrajectory, '/display_planned_path', 1)
+        pub = RvizPreview(node)
         plan_and_display(node, pub, start, front, choices, plane, payload)
     finally:
         node.destroy_node()

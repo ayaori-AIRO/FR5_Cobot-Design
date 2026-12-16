@@ -284,6 +284,8 @@ def reconstruct(folder, *, on_planning=None):
     if on_planning is not None:
         on_planning()
     extra = np.asarray(report["obstacles_m"]).reshape(-1, 3)*1000
+    from scan_labels import save_labels
+    save_labels(folder, frames, clouds)
     objects = plan(folder, clouds, config, extra=extra)
     preview = [merged.voxel_down_sample(.005).paint_uniform_color([.55, .67, .78])]
     preview.extend(markers(objects, clouds, np.asarray(config["plane"]), extra=extra))

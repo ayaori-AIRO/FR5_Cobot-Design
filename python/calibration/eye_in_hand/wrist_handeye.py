@@ -36,7 +36,10 @@ class FeedbackTransport(xmlrpc.client.Transport):
 
 class FlangeFeedback:
     """Read FR5 state frames. Timestamps are host receipt times in the ROS clock."""
-    def __init__(self, clock, *, use_rpc=False):
+    def __init__(self, clock, *, use_rpc=False, retry_slow_sample=False):
+        self.retry_slow_sample = retry_slow_sample
+        self.slow_samples = 0
+        self.last_slow_ms = 0.
         self.clock = clock
         self.frames = deque(maxlen=1024)
         self.lock = Lock()
@@ -65,10 +68,22 @@ class FlangeFeedback:
                                 raise ValueError(f"Invalid {name} feedback")
                             values.append(vector)
                         end = self.clock.now().nanoseconds
+                        if self.retry_slow_sample and end - start > 40_000_000:
+                            # A slow but complete response does not invalidate the RPC
+                            # connection. Require an entirely new stationary interval.
+                            with self.lock:
+                                self.frames.clear()
+                                self.slow_samples += 1
+                                self.last_slow_ms = (end-start)/1e6
+                                self.error = "FR5 feedback queries exceeded the sampling window"
+                            self.stop.wait(.02)
+                            continue
                         if not 0 <= end - start <= 40_000_000:
                             raise ValueError("FR5 feedback queries exceeded the sampling window")
                         with self.lock:
                             self.frames.append(((start + end) // 2, *values))
+                            if self.retry_slow_sample:
+                                self.error = "No matching timestamp"
                         self.stop.wait(.02)
             except (OSError, ValueError, xmlrpc.client.Error) as exc:
                 with self.lock:

@@ -216,7 +216,26 @@ def hull_corners(contour, area, rectangle):
     return quad[np.argsort(np.arctan2(offset[:, 1], offset[:, 0]))]
 
 
-def candidate_quads(frame, min_size):
+def perspective_quads(mask, min_size):
+    """Keep the actual four corners of skewed stickers instead of fitting a box."""
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if not min_size**2 * .65 <= area <= mask.size * .32:
+            continue
+        hull = cv2.convexHull(contour, clockwise=False)
+        polygon = cv2.approxPolyDP(hull, .03 * cv2.arcLength(hull, True), True)
+        if len(polygon) != 4 or not cv2.isContourConvex(polygon):
+            continue
+        quad = polygon.reshape(4, 2).astype(np.float32)
+        edges = np.linalg.norm(quad - np.roll(quad, 1, axis=0), axis=1)
+        if edges.min() < .75 * min_size or edges.max() > 3.4 * edges.min():
+            continue
+        if .7 * cv2.contourArea(quad) < area < 1.25 * cv2.contourArea(quad):
+            yield quad
+
+
+def candidate_quads(frame, min_size, *, wrist=False):
     gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (3, 3), 0)
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
     saturation = hsv[:, :, 1]
@@ -249,6 +268,14 @@ def candidate_quads(frame, min_size):
 
     # Preserve narrow gaps between white stickers and the surrounding work surface.
     bright = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 51, -10)
+    if wrist:
+        # A white sticker touching a lighter background can merge with it in
+        # the adaptive mask. Also look for its bright paper boundary directly.
+        raw_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        local = cv2.adaptiveThreshold(raw_gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                      cv2.THRESH_BINARY, 51, -10)
+        yield from perspective_quads(local, min_size)
+        yield from perspective_quads(cv2.inRange(raw_gray, 181, 255), min_size)
     weak_edges = cv2.Canny(gray, 15, 45)
     for mask, fill in ((bright, 0.62), (weak_edges, 0.59)):
         for contour, area, rectangle in contour_rectangles(mask, min_size, fill):
@@ -287,10 +314,10 @@ class LabelDetector:
         self.colors = np.asarray(colors, dtype=np.float32)
         self.classifier = train_classifier(labels)
 
-    def detect(self, frame):
+    def detect(self, frame, *, wrist=False):
         balanced = white_balance(frame)
         quads, shapes, colors = [], [], []
-        for quad in candidate_quads(balanced, self.min_size):
+        for quad in candidate_quads(balanced, self.min_size, wrist=wrist):
             transform = cv2.getPerspectiveTransform(quad, SQUARE)
             patch = cv2.warpPerspective(balanced, transform, (LABEL_SIZE, LABEL_SIZE), borderMode=cv2.BORDER_REPLICATE)
             feature = features(patch)

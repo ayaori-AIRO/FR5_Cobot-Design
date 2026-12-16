@@ -6,6 +6,7 @@ from threading import Thread
 
 import numpy as np
 import rclpy
+from rviz_preview import RvizPreview
 from fairino_msgs.srv import RemoteCmdInterface
 from geometry_msgs.msg import Pose
 from moveit_msgs.msg import DisplayTrajectory
@@ -248,10 +249,15 @@ def grip(send, width=None):
     raise ValueError(f'AG95 {action} 확인 실패 | 개도 {before}% → {pos}% | 완료 응답 {done}. 추가 이동 중지')
 
 
+def pose_error(actual, expected):
+    return (np.linalg.norm(actual[:3, 3]-expected[:3, 3]),
+            Rotation.from_matrix(actual[:3, :3].T @ expected[:3, :3]).magnitude())
+
+
 def pose_check(actual, expected):
-    require(np.linalg.norm(actual[:3, 3]-expected[:3, 3]) <= .003 and
-            Rotation.from_matrix(actual[:3, :3].T @ expected[:3, :3]).magnitude() <= .015,
-            '플랜지 목표 위치 또는 방향 불일치')
+    distance, angle = pose_error(actual, expected)
+    require(distance <= .003 and angle <= .015,
+            f'플랜지 목표 위치 또는 방향 불일치 | {distance*1000:.2f} mm, {np.degrees(angle):.3f}°')
 
 
 def fk_pose(motion, fk, joints):
@@ -381,7 +387,7 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
     cart = node.create_client(GetCartesianPath, '/compute_cartesian_path')
     fk = node.create_client(GetPositionFK, '/compute_fk')
     gripper = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
-    pub = node.create_publisher(DisplayTrajectory, '/display_planned_path', 1)
+    pub = RvizPreview(node, motion.stop)
     worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
     worker.start()
 
