@@ -11,7 +11,77 @@ import scanning
 from silhouette import filter_pixels, outline
 
 
+class ScanFeedbackTest(unittest.TestCase):
+    gap = "No FR5 feedback near image: FR5 feedback queries exceeded the sampling window"
+
+    def setUp(self):
+        self.motion = scanning.ScanReplay.__new__(scanning.ScanReplay)
+        self.motion.stop = Mock()
+        self.motion.stop.is_set.return_value = False
+        self.motion.execute = Mock()
+        self.motion.execute.wait_for_server.return_value = True
+        self.motion.execute.send_goal_async.return_value.result.return_value.accepted = True
+        self.motion.wait = Mock()
+        handle = Mock(accepted=True)
+        result = Mock()
+        result.result.error_code.val = 1
+        self.motion.wait.side_effect = [handle, result]
+        self.tr = Mock()
+        self.tr.joint_trajectory.joint_names = scanning.JOINTS
+        point = Mock(positions=[0.]*6)
+        point.time_from_start.sec = 1
+        point.time_from_start.nanosec = 0
+        self.tr.joint_trajectory.points = [point]
+
+    def test_recover_before_sending_only_once(self):
+        with patch.object(scanning.Replay, 'measured', side_effect=[
+                ValueError(self.gap), ValueError('Incomplete FR5 feedback around image'), np.zeros(6)]), \
+                patch('handeye_motion.ExecuteTrajectory.Goal'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_called_once()
+
+    def test_timeout_and_wrong_start_never_send(self):
+        with patch.object(scanning.Replay, 'measured', side_effect=ValueError(self.gap)), \
+                patch('scanning.time.monotonic', side_effect=[0., 4.]), self.assertRaisesRegex(ValueError, '시간 초과'):
+            self.motion.execute_checked(self.tr)
+        with patch.object(scanning.Replay, 'measured', side_effect=[ValueError(self.gap), np.ones(6)]), \
+                self.assertRaisesRegex(ValueError, 'Robot moved'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_not_called()
+
+    def test_motion_and_stop_are_not_retried(self):
+        with patch.object(scanning.Replay, 'measured', side_effect=ValueError('Flange moving: wait until stationary')) as read, \
+                self.assertRaisesRegex(ValueError, 'moving'):
+            self.motion.execute_checked(self.tr)
+        read.assert_called_once()
+        self.motion.stop.wait.side_effect = lambda _: setattr(self.motion.stop.is_set, 'return_value', True)
+        with patch.object(scanning.Replay, 'measured', side_effect=ValueError(self.gap)), \
+                self.assertRaisesRegex(ValueError, '중단'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_not_called()
+
+    def test_recollect_after_feedback_gap(self):
+        self.motion.node = Mock()
+        self.motion.node.get_clock.return_value.now.return_value.nanoseconds = 123
+        with patch('scanning.worktable_burst', side_effect=[ValueError(self.gap), 'fresh']) as burst:
+            self.assertEqual(scanning.capture_worktable(None, self.motion, 10, None, {}, .4), 'fresh')
+            self.assertEqual([call.args[2] for call in burst.call_args_list], [10, 123])
+
+
 class ScanTest(unittest.TestCase):
+    def test_scan_speed_only_changes_scan_requests(self):
+        start, goal = np.zeros(6), np.full(6, .1)
+        fast = scanning.scan_request(start, goal).motion_plan_request
+        slow = scanning.scan_request(start, goal, slow=True).motion_plan_request
+        original = scanning.plan_request(start, goal).motion_plan_request
+        self.assertEqual(slow, original)
+        self.assertEqual(slow.max_velocity_scaling_factor, .05)
+        self.assertEqual(slow.max_acceleration_scaling_factor, .05)
+        self.assertEqual(fast.max_velocity_scaling_factor, .10)
+        self.assertEqual(fast.max_acceleration_scaling_factor, .10)
+        self.assertEqual(fast.goal_constraints, slow.goal_constraints)
+        self.assertEqual(fast.start_state, slow.start_state)
+
     def test_single_wrist_and_worktable_median(self):
         motion = Mock()
         motion.stop.is_set.return_value = False
@@ -127,3 +197,15 @@ class OutlineTest(unittest.TestCase):
         self.assertEqual(len(filter_pixels(pts, pixels, 'front', views)[0]), 3)
         views['left'] = views['right']
         np.testing.assert_array_equal(filter_pixels(pts, pixels, 'front', views)[1], [0, 2])
+
+
+class ReturnFeedbackTest(unittest.TestCase):
+    def test_timeout_after_return_never_resends(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        motion.measured.side_effect = scanning.FeedbackTimeout('timeout')
+        with TemporaryDirectory() as tmp, patch.object(scanning, 'HERE', Path(tmp)), \
+                patch('scanning.time.sleep'), self.assertRaises(scanning.ReturnUnverified):
+            scanning.scan(motion, None, None, {'return_front': (np.zeros(6), 'path')}, {}, .4)
+        motion.execute_checked.assert_called_once_with('path')
+        motion.measured.assert_called_once_with(timeout=8.)

@@ -6,6 +6,8 @@ import cv2
 import numpy as np
 import open3d as o3d
 
+from tilt_geometry import candidates, pad_profile, parts, preview_shift, section
+
 OPEN = 95.
 GRASP_DEPTHS_MM = (30, 25, 20)
 # Approximate finger envelope for preview, not a robot collision model.
@@ -206,14 +208,14 @@ def lateral_alternatives(points, others, plane, depth, yaw, tip):
         yield '다른 접촉면', g
 
 
-def plan(folder, clouds, config):
+def plan(folder, clouds, config, *, extra=()):
     arrays = [np.asarray(cloud.points)*1000 for cloud in clouds]
     objects = []
     with np.load(folder/'top.npz') as top_view:
         top_args = tuple(top_view[key] for key in ('bgr', 'k', 'd', 'base_T_optical'))
     top_args[-1][:3, 3] += json.loads((folder/"reconstruction.json").read_text())["views"]["top"]["translation_m"]
     for i, points in enumerate(arrays):
-        others = np.vstack([np.empty((0, 3)), *arrays[:i], *arrays[i+1:]])
+        others = np.vstack([np.asarray(extra).reshape(-1, 3), *arrays[:i], *arrays[i+1:]])
         top = np.percentile(points[:, 2], 97)
         face = points[np.abs(points[:, 2]-top) < 5]
         axes = None
@@ -231,9 +233,9 @@ def plan(folder, clouds, config):
     for item in objects:
         g = item['grasp']
         if g is None:
-            print(f"물체 {item['id']} | 양쪽 접촉 또는 여유 공간 부족으로 보류")
+            print(f"물체 {item['id']} | 수직 파지 후보 없음")
         else:
-            print(f"물체 {item['id']} | 점수 {g['score']:.1f} | 손끝 중심 mm {np.round(g['tip_center_mm'], 1)}"
+            print(f"물체 {item['id']} | 수직 후보 점수 {g['score']:.1f} | 손끝 중심 mm {np.round(g['tip_center_mm'], 1)}"
                   f" | 닫힘축 {g['closing_yaw_deg']}° | 폭 {g['width_mm']:.1f} mm | 바닥 여유 {g['floor_gap_mm']:.1f} mm")
     data = dict(frame='base_link', preview_only=True, objects=objects)
     (folder/'grasp_points.json').write_text(json.dumps(data, indent=2, allow_nan=False))
@@ -251,12 +253,59 @@ def object_id(number, anchor):
                                    o3d.utility.Vector2iVector(lines)).paint_uniform_color([1, 1, 1])
 
 
-def markers(objects):
+def tilted_markers(number, data, choice, profile):
+    """Show the closed AG95 pads and nominal contact patches in base_link metres."""
     mesh = o3d.geometry.TriangleMesh
+    _, _, _, goal, q, _ = choice
+    rot, origin = goal[:3, :3], goal[:3, 3]
+    approach = rot[:, 2]
+    pads = list(parts(q))[2:4]
+    height = data[1]
+    # Project the overlap of the shifted pad and the hex face onto the tool axis.
+    shift = preview_shift(height, profile)
+    half_face = height/(2*np.sqrt(3))
+    pad_z = (pads[0][:, 2].min()+pads[0][:, 2].max())/2
+    for pad in pads:
+        lo, hi = pad.min(0), pad.max(0)
+        center = (lo+hi)/2
+        box = o3d.geometry.OrientedBoundingBox(origin+rot@center/1000, rot, (hi-lo)/1000)
+        box.color = [0, .9, 1]
+        yield o3d.geometry.LineSet.create_from_oriented_bounding_box(box)
+        face_z = center[2]+shift
+        contact_z = (max(lo[2], face_z-half_face)+min(hi[2], face_z+half_face))/2
+        inner = lo[0] if center[0] > 0 else hi[0]
+        contact = origin + rot@np.array([inner, 0., contact_z])/1000
+        yield mesh.create_sphere(.005).translate(contact).paint_uniform_color([.1, 1, .25])
+    midpoint = origin+approach*pad_z/1000
+    yield mesh.create_sphere(.004).translate(midpoint).paint_uniform_color([1, .1, .4])
+    start = midpoint-.095*approach
+    arrow = mesh.create_arrow(.0018, .005, .035, .012)
+    arrow.rotate(rot, center=np.zeros(3))
+    yield arrow.translate(start).paint_uniform_color([1, .75, 0])
+    yield from object_id(number, start+[.009, .012, .005])
+
+
+def markers(objects, clouds, plane, *, extra=()):
+    mesh = o3d.geometry.TriangleMesh
+    arrays = [np.asarray(cloud.points)*1000 for cloud in clouds]
+    profile = pad_profile()
     for item in objects:
+        number = item['id']
+        i = number-1  # Objects are score-sorted, clouds are in scan ID order.
+        data = section(arrays[i], plane)
+        if data is not None:
+            others = np.vstack([np.asarray(extra).reshape(-1, 3), *arrays[:i], *arrays[i+1:]])
+            choices = candidates(data, plane, others, profile)
+            if choices:
+                choice = choices[0]
+                print(f'물체 {number} | 4 Grasp | {choice[1]*30:+d}° 경사 후보 | 대향면 폭 {data[1]:.1f} mm')
+                yield from tilted_markers(number, data, choice, profile)
+                continue
         g = item['grasp']
         if not g:
+            print(f'물체 {number} | 4 Grasp | 표시할 파지 후보 없음')
             continue
+        print(f'물체 {number} | 4 Grasp | 수직 후보')
         tip = np.array(g['tip_center_mm'])/1000
         top = np.array(g['top_center_mm'])/1000
         yield from object_id(item["id"], top+[.009, .012, .055])

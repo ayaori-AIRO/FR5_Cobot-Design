@@ -11,7 +11,7 @@ from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist
 
 from segmentation import segment
-from silhouette import outline, filter_pixels, depth_evidence
+from silhouette import outline, filter_pixels, depth_evidence, project, FREE_SPACE_MARGIN
 from grasp_planning import markers, plan
 
 RESULTS = Path(__file__).resolve().parent / "result"
@@ -43,7 +43,58 @@ def latest():
     return folder
 
 
-def read_view(folder, name, config):
+def empty_mask(xyz, views):
+    """Only remove individual points contradicted by three registered views."""
+    votes = np.zeros(len(xyz), dtype=int)
+    for nearest, k, pose in views:
+        valid, uv, z = project(xyz, k, pose, nearest.shape)
+        votes[valid] += nearest[uv] > z + FREE_SPACE_MARGIN
+    return votes >= 3
+
+
+def read_view(folder, name, config, *, obstacles=None):
+    """Keep the same object ordering for reconstruction and downstream picks."""
+    frame = _read_view(folder, name, config)
+    points, objects = frame[:2]
+    if name != 'worktable' or len(objects) < 3:
+        return frame
+    # Small size alone never removes an object. Use larger objects as anchors.
+    small = [i for i, obj in enumerate(objects) if len(obj.pixels[0]) <= 128]
+    anchors = [obj.center for i, obj in enumerate(objects) if i not in small]
+    if not small or len(anchors) < 2:
+        return frame
+    views = []
+    supported = set()
+    for other in VIEWS:
+        if other == name or not (folder/f'{other}.npz').is_file():
+            continue
+        _, detections, _, depth, intrinsic, pose = _read_view(folder, other, config)
+        matched, shift, _ = match(np.asarray(anchors), detections)
+        if len(matched) < 2:
+            continue
+        pose[:3, 3] += shift
+        views.append((depth_evidence(depth)[1], intrinsic.intrinsic_matrix, pose))
+        for i in small:
+            if any(np.linalg.norm(obj.center+shift-objects[i].center) < .025 for obj in detections):
+                supported.add(i)
+    for i in reversed(small):
+        xyz = points[objects[i].pixels]
+        if i in supported:
+            continue
+        empty = empty_mask(xyz, views)
+        # A handful of residual samples cannot form a pick target. Preserve
+        # every unconfirmed point as an obstacle, independent of object IDs.
+        if empty.mean() >= .95:
+            remaining = xyz[~empty]
+            if obstacles is not None:
+                obstacles.extend(remaining.tolist())
+            print(f'작업대 분리 영역 {len(xyz)}점 | 3시점 빈 공간 {empty.sum()}점 제외, '
+                  f'미확인 {len(remaining)}점 충돌 검사 유지')
+            objects.pop(i)
+    return frame
+
+
+def _read_view(folder, name, config):
     with np.load(folder / f"{name}.npz") as data:
         depth = data["depth_m"]
         rgb = cv2.cvtColor(data["bgr"], cv2.COLOR_BGR2RGB)
@@ -98,6 +149,14 @@ def write_cloud(path, cloud):
         raise OSError(f"점군 저장 실패 {path}")
 
 
+def saved_obstacles(folder):
+    report = json.loads((folder/'reconstruction.json').read_text())
+    points = np.asarray(report.get('obstacles_m', []), dtype=float).reshape(-1, 3)
+    if not np.isfinite(points).all():
+        raise ValueError('저장된 미확인 점 좌표 오류')
+    return points
+
+
 def load_shapes(folder):
     """Load the same filtered per-object points as the RGB view, in metres."""
     report = json.loads((folder/'reconstruction.json').read_text())
@@ -121,7 +180,7 @@ def load_shapes(folder):
     return shapes
 
 
-def reconstruct(folder):
+def reconstruct(folder, *, on_planning=None):
     config = json.loads((folder / "workspace.json").read_text())
     print(folder, flush=True)
     missing = missing_views(folder)
@@ -139,10 +198,11 @@ def reconstruct(folder):
     by_view = o3d.geometry.PointCloud()
     frames = {}
     evidence = {}
+    report["obstacles_m"] = []
     for name in VIEWS:
         if name in missing:
             continue
-        points, objects, rgb, depth, intrinsic, pose = read_view(folder, name, config)
+        points, objects, rgb, depth, intrinsic, pose = read_view(folder, name, config, obstacles=report["obstacles_m"])
         if name == "worktable":
             if not objects:
                 raise ValueError("기준 작업대 영상에서 물체가 검출되지 않았습니다.")
@@ -196,6 +256,9 @@ def reconstruct(folder):
         labels, sizes, _ = mesh.cluster_connected_triangles()
         mesh.remove_triangles_by_mask(np.asarray(sizes)[np.asarray(labels)] < 25)
         mesh.remove_unreferenced_vertices()
+        if not len(mesh.triangles):
+            raise ValueError(f"물체 {index}의 작은 표면 조각 제거 후 메시가 비었습니다. "
+                             f"정제 점군 {len(cloud.points)}점, 스캔을 확인하세요.")
         mesh.compute_vertex_normals()
         # Archive unfiltered observations separately for offline diagnostics.
         obstacle = raw[index-1].voxel_down_sample(.002)
@@ -218,40 +281,76 @@ def reconstruct(folder):
     (folder / "reconstruction.json").write_text(json.dumps(report, indent=2))
     if missing:
         return [by_view], [merged], [surface]
-    objects = plan(folder, clouds, config)
+    if on_planning is not None:
+        on_planning()
+    extra = np.asarray(report["obstacles_m"]).reshape(-1, 3)*1000
+    objects = plan(folder, clouds, config, extra=extra)
     preview = [merged.voxel_down_sample(.005).paint_uniform_color([.55, .67, .78])]
-    preview.extend(markers(objects))
+    preview.extend(markers(objects, clouds, np.asarray(config["plane"]), extra=extra))
     return [by_view], [merged], [surface], preview
 
 
-def show(geometries):
+def show(geometries, folder, inspector=None):
     view = o3d.visualization.VisualizerWithKeyCallback()
-    mode = "4 Grasp" if len(geometries) == 4 else "Partial scan"
-    if not view.create_window(f"FR5 | 1 Views   2 RGB   3 Mesh   {mode}   Q Close", 1080, 720):
+    mode = "4 Grasp   5 Check" if len(geometries) == 4 else "Partial scan"
+    title = f"FR5 | 1 Views   2 RGB   3 Mesh   {mode}" if geometries else "FR5 | Check"
+    if not geometries or len(geometries) == 4:
+        title += "   N Object   T Angle   [ ] Step   G Peak   X Hide"
+    if not view.create_window(title+"   Q Close", 1080, 720):
         raise RuntimeError("Open3D 창을 열 수 없습니다.")
     try:
         options = view.get_render_option()
         options.background_color = np.array([.10, .12, .15])
         options.mesh_show_back_face = True
         options.point_size = 3
-        # Neutral shading makes the black surfaces and unobserved gaps visible.
-        geometries[2][0].paint_uniform_color([.65, .78, .85])
-        view.add_geometry(geometries[2][0])
-        control = view.get_view_control()
-        control.set_front([1., -.25, .65])
-        control.set_up([0., 0., 1.])
-        control.set_zoom(.48)
+        checking = False
 
-        def select(window, index):
+        def draw(window, items, reset):
             window.clear_geometries()
-            options.point_size = 2 if index == 3 else 3
-            for geometry in geometries[index]:
-                window.add_geometry(geometry, reset_bounding_box=False)
+            for geometry in items:
+                window.add_geometry(geometry, reset_bounding_box=reset)
+            if reset:
+                control = window.get_view_control()
+                control.set_front([1., -.25, .65])
+                control.set_up([0., 0., 1.])
+                control.set_zoom(.68 if checking else .48)
             return False
 
-        select(view, 3 if len(geometries) == 4 else 1)
-        for index in range(len(geometries)):
-            view.register_key_callback(ord("1")+index, lambda win, i=index: select(win, i))
+        def select(window, index):
+            nonlocal checking
+            reset = checking
+            checking = False
+            options.point_size = 2 if index == 3 else 3
+            return draw(window, geometries[index], reset)
+
+        def inspect(window, key):
+            nonlocal inspector, checking
+            if key != '5' and not checking:
+                return False
+            if inspector is None:
+                from grasp_inspection import Inspector
+                try:
+                    inspector = Inspector(folder, load_shapes(folder))
+                except (ValueError, OSError) as exc:
+                    print(exc, flush=True)
+                    return False
+            reset = not checking or key in '5NT'
+            checking = True
+            inspector.change(key)
+            options.point_size = 3
+            return draw(window, inspector.render(), reset)
+
+        if geometries:
+            geometries[2][0].paint_uniform_color([.65, .78, .85])
+            draw(view, geometries[2], True)
+            select(view, 3 if len(geometries) == 4 else 1)
+            for index in range(len(geometries)):
+                view.register_key_callback(ord("1")+index, lambda win, i=index: select(win, i))
+        if not geometries or len(geometries) == 4:
+            for key in '5NT[]GX':
+                view.register_key_callback(ord(key), lambda win, k=key: inspect(win, k))
+            if inspector is not None:
+                inspect(view, '5')
         view.run()
     finally:
         view.destroy_window()
@@ -261,10 +360,23 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", nargs="?", type=Path)
     parser.add_argument("--no-view", action="store_true")
+    parser.add_argument("--inspect", type=int, metavar="ID", help="재복원 없이 저장한 물체의 AG95 간섭 자세 확인")
     args = parser.parse_args()
     try:
-        geometries = reconstruct(args.folder or newest_scan())
-        if not args.no_view:
-            show(geometries)
+        folder = args.folder or newest_scan()
+        if args.inspect is not None:
+            from grasp_inspection import Inspector
+            inspector = Inspector(folder, load_shapes(folder), args.inspect)
+            if args.no_view:
+                for direction in range(len(inspector.options[args.inspect])):
+                    if direction:
+                        inspector.change('T')
+                    list(inspector.render())
+            else:
+                show([], folder, inspector)
+        else:
+            geometries = reconstruct(folder)
+            if not args.no_view:
+                show(geometries, folder)
     except (OSError, ValueError, RuntimeError) as exc:
         raise SystemExit(str(exc))

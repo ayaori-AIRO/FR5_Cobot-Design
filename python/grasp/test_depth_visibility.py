@@ -81,3 +81,18 @@ class ShapeCollisionTest(unittest.TestCase):
             model.points = o3d.utility.Vector3dVector(xyz)
             o3d.io.write_point_cloud(str(shape), model)
             np.testing.assert_array_equal(load_shapes(folder)[0], xyz)
+
+
+class ComponentVisibilityTest(unittest.TestCase):
+    def test_every_point_must_be_clear_in_three_views(self):
+        from reconstruction import empty_mask
+        xyz = np.array([[.5, .5, .5], [4., 4., .5]])
+        near = np.full((12, 12), .53)
+        view = (near, np.eye(3), np.eye(4))
+        self.assertTrue(empty_mask(xyz, [view]*3).all())
+        self.assertFalse(empty_mask(xyz, [view]*2).any())
+        for value in (0., .49, .505):
+            blocked = near.copy()
+            blocked[8, 8] = value
+            np.testing.assert_array_equal(empty_mask(xyz, [view, view, (blocked, *view[1:])]), [True, False])
+        self.assertFalse(empty_mask(xyz*[-1, 1, 1], [view]*3).any())

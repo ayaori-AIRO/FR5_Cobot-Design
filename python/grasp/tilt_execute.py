@@ -295,14 +295,15 @@ def remaining_choices(choices, blocked):
         yield choice, width
 
 
-def run_tilt(folder, number, *, execute, live_check=False):
+def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=None):
     batch = number is None
     print(folder, '| 전체 자동 선택' if batch else f'| 육각기둥 파지 대상 {number}번', flush=True)
     plane, models, matches = review(folder, number, False, execution=execute, batch=batch)
     order = batch_order(folder, models) if batch else [number]
     require(order and all(matches.get(i) for i in order), '물체 판정 또는 파지 후보 없음')
     config = json.loads((folder/'workspace.json').read_text())
-    points, objects, _, depth, *_ = read_view(folder, 'worktable', config)
+    unassigned = []
+    points, objects, _, depth, *_ = read_view(folder, 'worktable', config, obstacles=unassigned)
     if live_check:
         edge_mask = depth_evidence(depth)[0]
         edges = [points[obj.pixels][edge_mask[obj.pixels]] for obj in objects]
@@ -342,6 +343,8 @@ def run_tilt(folder, number, *, execute, live_check=False):
             return
         feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
         motion = Replay(node, feedback)
+        if stop is not None:
+            motion.stop = stop
         report_scene_mode(live_check)
         camera = Camera(node, depth_only=True) if live_check else None
         wrist = (Camera(node, "wrist", depth_only=True, queue_size=2*DEPTH_FRAMES)
@@ -365,7 +368,7 @@ def run_tilt(folder, number, *, execute, live_check=False):
             require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
             if live_check:
                 verify_live(camera, node, config, clouds, (), pending)
-            answer = input('전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
+            answer = (confirm or input)('전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
             require(answer.strip().upper() == 'A', '실행 취소')
 
         planner = None
@@ -387,6 +390,8 @@ def run_tilt(folder, number, *, execute, live_check=False):
                 require(not motion.stop.is_set(), '중단 요청')
                 target_points = models[i]
                 neighbors = [p for j, p in models.items() if j != i]
+                if unassigned:
+                    neighbors.append(np.asarray(unassigned)*1000)
                 if live_check:
                     if sign == 0:
                         observations, target_points = verify_vertical(
