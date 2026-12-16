@@ -282,6 +282,34 @@ class SweepTest(unittest.TestCase):
         check_scene(clouds, clouds, (), pending)
 
 
+class SpatialSurfaceTest(unittest.TestCase):
+    def setUp(self):
+        xy = np.indices((12, 12)).reshape(2, -1).T * .001
+        self.base = np.column_stack((xy, np.zeros(len(xy))))
+        noise = np.column_stack((xy[::15], np.arange(10)*.004 + .008))
+        self.noisy = np.vstack((self.base, noise))
+
+    def test_symmetric_filter_preserves_collision_points_and_raw_check(self):
+        for saved, live in ((self.base, self.noisy), (self.noisy, self.base)):
+            with self.assertRaisesRegex(ValueError, '표면 불일치'):
+                check_scene([saved], [live])
+            result = check_scene([saved], [live], filter_surface=True)
+            self.assertIs(result[0], live)
+
+    def test_dense_change_and_motion_still_rejected(self):
+        changed = self.base.copy()
+        changed[:24, 2] += .009
+        with self.assertRaisesRegex(ValueError, '표면 불일치'):
+            check_scene([self.base], [changed], filter_surface=True)
+        with self.assertRaisesRegex(ValueError, '중심 이동'):
+            check_scene([self.base], [self.base + [.006, 0, 0]], filter_surface=True)
+
+    def test_sparse_data_kept(self):
+        from pick_one import comparison_surface
+        sparse = self.base * 10
+        self.assertIs(comparison_surface(sparse), sparse)
+
+
 class SurfaceRecheckTest(unittest.TestCase):
     @staticmethod
     def verify(shifts, delay_at=None):

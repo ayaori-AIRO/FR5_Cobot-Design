@@ -14,7 +14,7 @@ from scipy.spatial import ConvexHull, cKDTree
 from camera import Camera, DEPTH_FRAMES, median_depth
 from hex_tilt_preview import review
 from pick_one import (check_held, command, gripper_state, opening, perform, pose_check,
-                      require, verify_live, wait_arrival)
+                      report_scene_mode, require, verify_live, wait_arrival)
 from reconstruction import read_view
 from scanning import JOINTS, FlangeFeedback, Replay, wrist_transform
 from silhouette import depth_evidence, project, FREE_SPACE_MARGIN
@@ -22,8 +22,15 @@ from tilt_geometry import MARGIN, clearance, parts, check_open_descent, open_pad
 from tilt_rviz import Planner, check_closure, flange, plan_cycle, publish_paths
 
 
-def validate_legs(legs):
-    require(len(legs) == 6, '파지 경로 누락')
+def end_state(legs):
+    _, goal, _, tr = legs[-1]
+    jt = tr.joint_trajectory
+    order = [jt.joint_names.index(name) for name in JOINTS]
+    return np.asarray(jt.points[-1].positions)[order], goal
+
+
+def validate_legs(legs, *, return_front=True):
+    require(len(legs) == (6 if return_front else 5), '파지 경로 누락')
     for index, (_, _, jaw, trajectory) in enumerate(legs):
         jt = trajectory.joint_trajectory
         require(len(jt.joint_names) == 6 and set(jt.joint_names) == set(JOINTS)
@@ -33,24 +40,23 @@ def validate_legs(legs):
         require(0 < jaw <= .93 if index in (2, 3) else jaw == 0., 'AG95 개폐 순서 오류')
 
 
-def recheck(legs, number, plane, payload, observations):
-    """Recheck both accepted median and most recent raw scene in saved ID order."""
-    neighbors = np.vstack([np.empty((0, 3)), *(points*1000 for scene in observations
-                            for i, points in enumerate(scene, 1) if i != number)])
+def recheck(legs, plane, payload, neighbors):
+    """Check the payload and gripper path against neighboring points in mm."""
     # Use the XY footprint throughout the vertical lift, including lateral tolerance.
     faces = ConvexHull(payload[:, :2]).equations
     require(not np.any(np.all(neighbors[:, :2] @ faces[:, :2].T + faces[:, 2] < MARGIN+3, axis=1)),
             '상승 물체 주변에 다른 물체가 있습니다.')
     check_closure(legs[1][1], plane, neighbors)
-    for label, _, angle, trajectory in legs:
+    scene = np.vstack((neighbors, payload))
+    for index, (label, _, angle, trajectory) in enumerate(legs):
+        obstacles = scene if index in (0, 5) else neighbors
         pieces = list(parts(angle))
         jt = trajectory.joint_trajectory
         order = [jt.joint_names.index(name) for name in JOINTS]
         for point in jt.points:
             pose = flange(np.asarray(point.positions)[order])
-            require(min(clearance(pose, plane, neighbors, pieces)) >= MARGIN,
-                    f'{label} 실시간 점군 간섭')
-    return neighbors
+            require(min(clearance(pose, plane, obstacles, pieces)) >= MARGIN,
+                    f'{label} 주변 점군 간섭')
 
 
 class CandidateBlocked(ValueError):
@@ -220,12 +226,14 @@ def verify_vertical(folder, goal, model, edges, number, observe, confirm):
 
 
 def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode='경사', *,
-                  confirmed=False, replacement=None):
-    validate_legs(legs)
+                  confirmed=False, replacement=None, entry=None, return_front=True):
+    validate_legs(legs, return_front=return_front)
+    initial = entry if entry is not None else (start, front)
 
-    def ready():
-        require(np.max(abs(motion.measured()-start)) < .01, '스캔 정면 자세에서 시작하세요.')
-        pose_check(motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)[0], front)
+    def ready(state=initial):
+        joints, pose = state
+        require(np.max(abs(motion.measured()-joints)) < .01, '계획한 연결 또는 정면 관절 자세 불일치')
+        pose_check(motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)[0], pose)
         require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
 
     ready()
@@ -259,9 +267,13 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
                 check_held(send, held)
 
     perform(move, send, width)
-    move(5)
-    ready()
-    print(f'{mode} 파지, 50 mm 상승, 제자리 놓기 및 정면 복귀 완료')
+    if return_front:
+        move(5)
+        ready((start, front))
+        print(f'{mode} 파지, 50 mm 상승, 제자리 놓기 및 정면 복귀 완료')
+    else:
+        ready(end_state(legs))
+        print(f'{mode} 파지, 50 mm 상승, 제자리 놓기 및 상공 후퇴 완료')
 
 
 def batch_order(folder, models):
@@ -283,7 +295,7 @@ def remaining_choices(choices, blocked):
         yield choice, width
 
 
-def run_tilt(folder, number, *, execute):
+def run_tilt(folder, number, *, execute, live_check=False):
     batch = number is None
     print(folder, '| 전체 자동 선택' if batch else f'| 육각기둥 파지 대상 {number}번', flush=True)
     plane, models, matches = review(folder, number, False, execution=execute, batch=batch)
@@ -291,9 +303,10 @@ def run_tilt(folder, number, *, execute):
     require(order and all(matches.get(i) for i in order), '물체 판정 또는 파지 후보 없음')
     config = json.loads((folder/'workspace.json').read_text())
     points, objects, _, depth, *_ = read_view(folder, 'worktable', config)
-    edge_mask = depth_evidence(depth)[0]
-    edges = [points[obj.pixels][edge_mask[obj.pixels]] for obj in objects]
-    clouds = [points[obj.pixels] for obj in objects]
+    if live_check:
+        edge_mask = depth_evidence(depth)[0]
+        edges = [points[obj.pixels][edge_mask[obj.pixels]] for obj in objects]
+        clouds = [points[obj.pixels] for obj in objects]
     require(sorted(models) == list(range(1, len(objects)+1)), '스캔 물체 ID 불일치')
     with np.load(folder/'front.npz') as scan:
         start = scan['joints_rad']
@@ -305,11 +318,19 @@ def run_tilt(folder, number, *, execute):
     feedback = motion = worker = None
     try:
         pub = node.create_publisher(DisplayTrajectory, '/display_planned_path', 1)
-        plans, displays = {}, []
+        plans, displays, entries = {}, [], {}
+        # Wrist cross-validation needs the saved front viewpoint for every pick.
+        linked = batch and not live_check and len(order) > 1
+        entry = None
         for i in order:
+            return_front = not linked or i == order[-1]
+            entries[i] = (entry, return_front)
             print(f'물체 {i} 계획 중', flush=True)
-            display, legs, width, sign = plan_cycle(node, start, front, matches[i], plane, models[i])
-            validate_legs(legs)
+            display, legs, width, sign = plan_cycle(
+                node, start, front, matches[i], plane, models[i],
+                entry=entry, return_front=return_front)
+            validate_legs(legs, return_front=return_front)
+            entry = None if return_front else end_state(legs)
             plans[i] = (legs, width, sign)
             displays.append(display)
         publish_paths(pub, displays)
@@ -321,9 +342,10 @@ def run_tilt(folder, number, *, execute):
             return
         feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
         motion = Replay(node, feedback)
-        camera = Camera(node, depth_only=True)
+        report_scene_mode(live_check)
+        camera = Camera(node, depth_only=True) if live_check else None
         wrist = (Camera(node, "wrist", depth_only=True, queue_size=2*DEPTH_FRAMES)
-                 if any(not sign for _, _, sign in plans.values()) else None)
+                 if live_check and any(not sign for _, _, sign in plans.values()) else None)
         client = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
         worker = Thread(target=rclpy.spin, args=(node,), daemon=True)
         worker.start()
@@ -341,14 +363,16 @@ def run_tilt(folder, number, *, execute):
         if batch:
             require(np.max(abs(motion.measured()-start)) < .01, '스캔 정면 자세에서 시작하세요.')
             require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
-            verify_live(camera, node, config, clouds, (), pending)
-            answer = input('전체 실물 파지 | 모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
+            if live_check:
+                verify_live(camera, node, config, clouds, (), pending)
+            answer = input('전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
             require(answer.strip().upper() == 'A', '실행 취소')
 
         planner = None
         completed = []
         for i in order:
             legs, width, sign = plans[i]
+            entry, return_front = entries[i]
             print(f'물체 {i} 시작 ({len(completed)+1}/{len(order)})', flush=True)
 
             def validate_scene():
@@ -360,16 +384,22 @@ def run_tilt(folder, number, *, execute):
                     after = node.get_clock().now().nanoseconds
                     return verify_live(camera, node, config, clouds, tuple(completed), pending)
 
+                require(not motion.stop.is_set(), '중단 요청')
+                target_points = models[i]
+                neighbors = [p for j, p in models.items() if j != i]
+                if live_check:
+                    if sign == 0:
+                        observations, target_points = verify_vertical(
+                            folder, legs[1][1], models[i], edges[i-1], i, observe,
+                            lambda xyz: wrist_free(wrist, feedback, front, camera.stamp_ns, xyz, after=after))
+                    else:
+                        observations = observe()
+                    neighbors.extend(points*1000 for scene in observations
+                                     for j, points in enumerate(scene, 1) if j != i)
                 if sign == 0:
-                    observations, target_points = verify_vertical(
-                        folder, legs[1][1], models[i], edges[i-1], i, observe,
-                        lambda xyz: wrist_free(wrist, feedback, front, camera.stamp_ns, xyz, after=after))
                     check_open_descent(target_points, legs[1][1])
-                else:
-                    observations = observe()
-
-                neighbors = recheck(legs, i, plane, models[i], observations)
-                all_points = np.vstack([neighbors, *(p for j, p in models.items() if j != i)])
+                all_points = np.vstack([np.empty((0, 3)), *neighbors])
+                recheck(legs, plane, models[i], all_points)
 
                 def check_pose(pose):
                     check_closure(pose, plane, all_points)
@@ -384,11 +414,12 @@ def run_tilt(folder, number, *, execute):
                 try:
                     execute_cycle(motion, send, legs, width, start, front, validate_scene,
                                   mode=f'{sign*30:+d}° 경사' if sign else '수직',
-                                  confirmed=batch and replacement is None, replacement=replacement)
+                                  confirmed=batch and replacement is None, replacement=replacement,
+                                  entry=entry, return_front=return_front)
                     break
                 except CandidateBlocked as exc:
                     # Only raised by the stationary wrist/pad check in validate_scene.
-                    if sign or motion.stop.is_set():
+                    if not live_check or sign or motion.stop.is_set():
                         raise
                     print(f'물체 {i} | {exc} | 정면에서 대체 파지 탐색', flush=True)
                     blocked = np.vstack((blocked, exc.xyz*1000))

@@ -38,7 +38,7 @@ class TiltExecutionTest(unittest.TestCase):
         self.events.append(i)
         self.motion.feedback.at_rest.return_value = self.legs[i][1].copy(), np.zeros(6)
 
-    def simulate(self, answer='A', missed=False, dropped=False, blocked=False):
+    def simulate(self, answer='A', missed=False, dropped=False, blocked=False, return_front=True):
         def send(text):
             if text.startswith('MoveGripper'):
                 self.pos = 100 if ',100,' in text else (0 if missed else 73)
@@ -56,11 +56,22 @@ class TiltExecutionTest(unittest.TestCase):
             return Mock()
 
         with patch('builtins.input', return_value=answer), patch('time.sleep'),                 patch('time.monotonic', side_effect=np.arange(0, 100, .2)):
-            execute_cycle(self.motion, send, self.legs, 69.2, np.zeros(6), self.front, check)
+            execute_cycle(self.motion, send, self.legs if return_front else self.legs[:5],
+                          69.2, np.zeros(6), self.front, check, return_front=return_front)
 
     def test_complete(self):
         self.simulate()
         self.assertEqual(self.events, [0, 1, 73, 2, 3, 100, 4, 5])
+
+    def test_intermediate_pick_ends_open_above_object(self):
+        self.legs[4][3].joint_trajectory.points[-1].positions = [0.] * 6
+        self.simulate(return_front=False)
+        self.assertEqual(self.events, [0, 1, 73, 2, 3, 100, 4])
+
+    def test_wrong_retreat_joints_block_transfer(self):
+        with self.assertRaisesRegex(ValueError, '관절 자세 불일치'):
+            self.simulate(return_front=False)
+        self.assertEqual(self.events[-1], 4)
 
     def test_cancel_and_scene_change(self):
         for kwargs in (dict(answer=''), dict(blocked=True)):
@@ -100,7 +111,7 @@ class TiltExecutionTest(unittest.TestCase):
             check_closure(low, np.zeros(3), np.empty((0, 3)))
 
 
-    def batch(self, execute, answer='A', fail=False):
+    def batch(self, execute, answer='A', fail=False, live_check=False):
         import json
         from contextlib import ExitStack
         from pathlib import Path
@@ -122,15 +133,27 @@ class TiltExecutionTest(unittest.TestCase):
             points = np.zeros((1, 3))
             app.review.return_value = (np.zeros(3), {1: points, 2: points}, {1: 'saved', 2: 'tilt'})
             app.read_view.return_value = (points[None], [Mock(pixels=([0], [0]))]*2, None, np.ones((1, 1)))
-            app.plan_cycle.side_effect = lambda n, s, f, c, p, m: (Mock(), self.legs, 65., int(c == 'tilt'))
+            def plan(n, s, f, c, p, m, *, entry, return_front):
+                if c == 'saved' and not live_check:
+                    np.testing.assert_array_equal(entry[0], np.full(6, 4.))
+                    np.testing.assert_array_equal(entry[1], self.legs[4][1])
+                else:
+                    self.assertIsNone(entry)
+                self.assertEqual(return_front, live_check or c == 'saved')
+                return Mock(), self.legs if return_front else self.legs[:5], 65., int(c == 'tilt')
+            app.plan_cycle.side_effect = plan
             app.Replay.return_value = self.motion
             app.opening.return_value = 100
             app.gripper_state.return_value = 1
-            app.recheck.return_value = points
+            self.path_check = app.recheck
+            self.camera = app.Camera
+            self.pad_check = app.check_open_descent
             scene = ([points, points], [points, points])
             app.verify_live.side_effect = [scene, ValueError('changed') if fail else scene, scene]
 
-            def simulate(*args, mode, confirmed, replacement):
+            def simulate(*args, mode, confirmed, replacement, entry, return_front):
+                self.assertEqual(return_front, live_check or mode == '수직')
+                self.assertEqual(entry is None, live_check or mode != '수직')
                 self.assertTrue(confirmed)
                 args[6]()
                 self.events.append(mode)
@@ -138,7 +161,7 @@ class TiltExecutionTest(unittest.TestCase):
             app.execute_cycle.side_effect = simulate
             self.feedback = app.FlangeFeedback
             self.live = app.verify_live
-            app.run_tilt(folder, None, execute=execute)
+            app.run_tilt(folder, None, execute=execute, live_check=live_check)
 
     def test_batch_preview_is_read_only(self):
         self.batch(False)
@@ -146,8 +169,18 @@ class TiltExecutionTest(unittest.TestCase):
         self.prompt.assert_not_called()
         self.assertEqual(self.events, [])
 
-    def test_batch_score_order_and_live_recheck(self):
+    def test_batch_saved_only_keeps_path_and_pad_checks(self):
         self.batch(True)
+        self.camera.assert_not_called()
+        self.live.assert_not_called()
+        self.assertEqual(self.events, ['+30° 경사', '수직'])
+        self.assertEqual(self.path_check.call_count, 2)
+        self.pad_check.assert_called_once()
+        for call in self.path_check.call_args_list:
+            self.assertEqual(call.args[3].shape, (1, 3))
+
+    def test_batch_score_order_and_live_recheck(self):
+        self.batch(True, live_check=True)
         self.prompt.assert_called_once()
         self.assertEqual(self.events, ['+30° 경사', '수직'])
         self.assertEqual([call.args[4] for call in self.live.call_args_list], [(), (), (2,)])
@@ -159,7 +192,7 @@ class TiltExecutionTest(unittest.TestCase):
 
     def test_batch_scene_change_stops_before_motion(self):
         with self.assertRaisesRegex(ValueError, 'changed'):
-            self.batch(True, fail=True)
+            self.batch(True, fail=True, live_check=True)
         self.assertEqual(self.events, [])
 
 
@@ -173,6 +206,52 @@ class TiltExecutionTest(unittest.TestCase):
         preview.assert_called_once()
         verify.assert_called_once()
         self.motion.execute_checked.assert_not_called()
+
+
+class LinkedPreviewTest(unittest.TestCase):
+    def test_three_objects_share_endpoints_and_return_once(self):
+        from tilt_execute import end_state
+        from tilt_rviz import path
+
+        # Encode XYZ directly in fake joints to check every planning boundary.
+        def pose(q):
+            result = np.eye(4)
+            result[:3, 3] = q[:3]
+            return result
+
+        def leg(planner, cart, fk, joints, goal, jaw, distance):
+            np.testing.assert_allclose(distance, np.linalg.norm(goal[:3, 3]-joints[:3]))
+            end = np.r_[goal[:3, 3], np.zeros(3)]
+            tr = RobotTrajectory()
+            jt = tr.joint_trajectory
+            jt.joint_names = list(reversed(JOINTS))
+            jt.points = [JointTrajectoryPoint(positions=q[::-1].tolist()) for q in (joints, end)]
+            return tr, end
+
+        start = np.array([0., 0., .5, 0., 0., 0.])
+        payload = np.array([[0., 0., 0.], [10., 0., 0.], [0., 10., 0.]])
+        labels = []
+        entry = None
+        with patch('tilt_rviz.plan_leg', side_effect=leg), patch('tilt_rviz.flange', side_effect=pose), \
+                patch('tilt_rviz.clearance', return_value=(50., 50.)) as gaps:
+            for i in range(1, 4):
+                above = pose([i*.1, 0., .35])
+                target = pose([i*.1, 0., .25])
+                gaps.reset_mock()
+                display, legs = path(Mock(), start, pose(start), above, target, .32,
+                                     np.zeros(3), np.empty((0, 3)), payload,
+                                     entry=entry, return_front=i == 3)
+                np.testing.assert_array_equal(gaps.call_args_list[0].args[2], payload)
+                np.testing.assert_allclose(display.trajectory_start.joint_state.position[:6],
+                                           start if entry is None else entry[0])
+                self.assertEqual(len(display.trajectory), len(legs))
+                labels.extend(item[0] for item in legs)
+                entry = end_state(legs)
+                np.testing.assert_allclose(entry[1], above if i < 3 else pose(start))
+        self.assertEqual(len(labels), 16)
+        self.assertEqual(labels.count('다음 물체 상공 이동'), 2)
+        self.assertEqual(labels.count('정면 복귀'), 1)
+        self.assertEqual(labels[-1], '정면 복귀')
 
 
 class AlternativeTest(unittest.TestCase):

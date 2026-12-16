@@ -68,7 +68,18 @@ class SurfaceMismatch(ValueError):
     """A surface discrepancy can be rechecked while stationary."""
 
 
-def check_scene(clouds, current, completed=(), pending=()):
+def comparison_surface(points):
+    """Exclude isolated samples only from the median-to-median surface metric."""
+    # Fourth nearest includes the query point itself. Keep sparse observations
+    # intact if filtering would discard over 10% or leave too little support.
+    distances = cKDTree(points).query(points, k=[4])[0][:, 0]
+    keep = distances <= .003
+    if keep.sum() < max(60, .90 * len(points)):
+        return points
+    return points[keep]
+
+
+def check_scene(clouds, current, completed=(), pending=(), *, filter_surface=False):
     """Keep all target checks. Re-check placed objects as nearby obstacles."""
     if len(current) != len(clouds):
         raise CountMismatch(f'작업대 검출 수 불일치 | 기준 {len(clouds)}개, 관측 {len(current)}개')
@@ -92,16 +103,19 @@ def check_scene(clouds, current, completed=(), pending=()):
             require(gap >= MIN_NEIGHBOR_MM and b[:, 2].max() <= above[2, 3]-.25,
                     f'물체 {number}가 물체 {target_id} 접근 영역과 간섭합니다. '
                     f'수평 여유 {gap:.1f} mm, 상공 높이도 확인하세요.')
+        # Preserve original points for motion, clearance and downstream pad checks.
+        surface_a, surface_b = (comparison_surface(a), comparison_surface(b)) if filter_surface else (a, b)
+        pairs = ((surface_a, surface_b), (surface_b, surface_a))
         if number in completed and pending:
             # A placed object can turn, but must remain upright in its own area.
             require(delta < .015 and abs(np.percentile(a[:, 2], 97)-np.percentile(b[:, 2], 97)) < .005,
                     f'완료 물체 {number} 이동 또는 높이 변경. 다시 스캔하세요.')
-            for x, y in ((a, b), (b, a)):
+            for x, y in pairs:
                 require(np.percentile(cKDTree(x).query(y)[0], 95) < .015,
                         f'완료 물체 {number} 표면 변경. 다시 스캔하세요.')
             continue
         require(delta < .005, f'물체 {number} 중심 이동 {delta*1000:.1f} mm. 다시 스캔하세요.')
-        error = max(np.percentile(cKDTree(x).query(y)[0], 95) for x, y in ((a, b), (b, a)))
+        error = max(np.percentile(cKDTree(x).query(y)[0], 95) for x, y in pairs)
         require(np.isfinite(error), f'물체 {number} 표면 좌표 오류')
         if error >= .006:
             mismatches.append(f'물체 {number} 표면 불일치 (95백분위 {error*1000:.2f} mm, '
@@ -117,7 +131,7 @@ def verify_live(camera, node, config, clouds, completed=(), pending=()):
         points, objects = segment(camera, depth, config)
         return [points[obj.pixels] for obj in objects]
 
-    print(f'작업대 깊이 확인 중 | {DEPTH_FRAMES}장씩 중앙값 계산', flush=True)
+    print(f'작업대 깊이 확인 중 | {DEPTH_FRAMES}장씩 중앙값 계산 | 저장·실시간 표면 공간 필터', flush=True)
     clock = node.get_clock()
     stamp = clock.now().nanoseconds
     deadline = time.monotonic()+10
@@ -153,7 +167,7 @@ def verify_live(camera, node, config, clouds, completed=(), pending=()):
         frames.clear()
         source = '15장 중앙값'
         try:
-            ordered = check_scene(clouds, observed, completed, pending)
+            ordered = check_scene(clouds, observed, completed, pending, filter_surface=True)
             # A late movement must not be hidden by the temporal median.
             # Match the latest frame to the median using the same strict limits.
             source = '마지막 원본 영상'
@@ -349,10 +363,18 @@ def sequence(jobs, visit, verify, pick_all):
     print('전체 물체 처리 및 정면 복귀 완료' if pick_all else '단일 물체 처리 및 정면 복귀 완료')
 
 
-def run(node, feedback, scene, execute, pick_all=False):
+def report_scene_mode(live_check):
+    if live_check:
+        print('실시간 카메라 검사 사용', flush=True)
+    else:
+        print('저장 스캔만 사용 | 물체 이동·새 장애물 자동 감지 없음. 배치가 바뀌면 취소하고 다시 스캔하세요.', flush=True)
+
+
+def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
     config, clouds, front, front_pose, jobs = scene
     motion = Replay(node, feedback)
-    camera = Camera(node, depth_only=True)
+    report_scene_mode(live_check)
+    camera = Camera(node, depth_only=True) if live_check else None
     cart = node.create_client(GetCartesianPath, '/compute_cartesian_path')
     fk = node.create_client(GetPositionFK, '/compute_fk')
     gripper = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
@@ -366,11 +388,12 @@ def run(node, feedback, scene, execute, pick_all=False):
     def at_front(completed=()):
         require(np.max(abs(motion.measured()-front)) < .01, '스캔 정면 자세에서 시작하세요.')
         require(opening(send) >= 98, 'AG95 완전 열림 필요')
-        pending = [(number, targets[0], targets[1]) for number, _, targets in jobs
-                   if number not in completed]
         pose_check(feedback.at_rest(node.get_clock().now().nanoseconds)[0], front_pose)
-        verify_live(camera, node, config, clouds, completed, pending)
-        require(np.max(abs(motion.measured()-front)) < .01, '깊이 확인 중 정면 자세 변경')
+        if live_check:
+            pending = [(number, targets[0], targets[1]) for number, _, targets in jobs
+                       if number not in completed]
+            verify_live(camera, node, config, clouds, completed, pending)
+        require(np.max(abs(motion.measured()-front)) < .01, '정면 자세 변경')
 
     try:
         for client in (cart, fk, gripper):
@@ -380,7 +403,7 @@ def run(node, feedback, scene, execute, pick_all=False):
         prev = fk_pose(motion, fk, joints)
         pose_check(feedback.at_rest(node.get_clock().now().nanoseconds)[0], prev)
         if pick_all and not execute and np.max(abs(joints-front)) >= .01:
-            print('저장된 정면 자세 기준 미리보기 전용 | 현장 영상 검증은 정면에서 실행합니다.')
+            print('저장된 정면 자세 기준 미리보기 전용')
             joints = front.copy()
             prev = fk_pose(motion, fk, joints)
             pose_check(prev, front_pose)
@@ -418,7 +441,7 @@ def run(node, feedback, scene, execute, pick_all=False):
             time.sleep(.5)
             print('RViz 팔 경로 미리보기 완료. 실제 이동 및 그리퍼 명령 없음.')
             return
-        require(input('경로와 주변 공간, 비상정지 확인 후 실제 동작은 A, 취소는 Enter: ').strip().upper() == 'A',
+        require(input('스캔 당시 배치·경로·주변 공간·비상정지 확인 후 실제 동작은 A, 취소는 Enter: ').strip().upper() == 'A',
                 '실행 취소')
 
         def follow(tr, target, held=None):
@@ -460,10 +483,13 @@ def main():
     mode.add_argument('--offline', action='store_true', help='로봇 연결 없이 저장된 좌표 확인')
     mode.add_argument('--tilt-preview', action='store_true', help='--id로 누운 육각기둥 하나의 경사 우선·복원 파지점 대체 경로 표시')
     mode.add_argument('--tilt-execute', action='store_true', help='--id 한 개 경사 우선·복원 파지점 대체 파지, 경로 표시 후 A 입력 시 실물 실행')
+    parser.add_argument('--live-check', action='store_true', help='저장 스캔에 더해 실행 전 카메라로 물체를 재검사')
     args = parser.parse_args()
+    if args.live_check and not (args.execute or args.tilt_execute):
+        parser.error('--live-check는 --execute 또는 --tilt-execute와 함께 사용하세요.')
     if args.all and not args.offline and not (args.tilt_execute or args.tilt_preview):
         from tilt_execute import run_tilt
-        run_tilt(latest(), None, execute=args.execute)
+        run_tilt(latest(), None, execute=args.execute, live_check=args.live_check)
         return
     if args.all and args.offline:
         print('저장된 일반 파지 좌표만 표시합니다. 경사 선택은 --all 미리보기에서 확인하세요.')
@@ -471,7 +497,7 @@ def main():
         if args.id is None or args.id < 1:
             parser.error('--tilt-execute에는 양수 --id 하나가 필요합니다.')
         from tilt_execute import run_tilt
-        run_tilt(latest(), args.id, execute=True)
+        run_tilt(latest(), args.id, execute=True, live_check=args.live_check)
         return
     if args.tilt_preview:
         if args.id is None:
@@ -491,7 +517,7 @@ def main():
     node = rclpy.create_node('ag95_pick_one')
     feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
     try:
-        run(node, feedback, scene, args.execute, args.all)
+        run(node, feedback, scene, args.execute, args.all, live_check=args.live_check)
     finally:
         feedback.stop.set()
         node.destroy_node()

@@ -80,17 +80,26 @@ def animate_jaw(jt, angle, finish, pose, plane, others):
         jt.points.append(p)
 
 
-def path(planner, start, front, above, target, angle, plane, others, payload):
+def path(planner, start, front, above, target, angle, plane, others, payload, *,
+         entry=None, return_front=True):
+    joints, prev = entry if entry is not None else (start, front)
     display = DisplayTrajectory()
     display.trajectory_start.joint_state.name = JOINTS+[JAW]
-    display.trajectory_start.joint_state.position = [*start.tolist(), 0.]
+    display.trajectory_start.joint_state.position = [*joints.tolist(), 0.]
     legs = []
-    joints, prev = start, front
     # Conservatively check the carried footprint over the entire vertical lift.
     bounds = ConvexHull(payload[:, :2]).equations
     faces = bounds[:, :2]
     payload_local = (payload-target[:3, 3]*1000) @ target[:3, :3]
-    for label, goal, jaw, finish in cycle(front, above, target, angle):
+    stages = cycle(front, above, target, angle)
+    if not return_front:
+        stages = stages[:-1]
+    # During transit the gripper must clear even the object it is about to pick.
+    scene = np.vstack((others, payload))
+    for index, (label, goal, jaw, finish) in enumerate(stages):
+        if index == 0 and entry is not None:
+            label = '다음 물체 상공 이동'
+        obstacles = scene if index in (0, 5) else others
         if abs(target[2, 2]+1) < 1e-4:
             label = label.replace('경사', '수직')
         print(label, '계획 중', flush=True)
@@ -105,7 +114,7 @@ def path(planner, start, front, above, target, angle, plane, others, payload):
         pieces = list(parts(jaw))
         for point in jt.points:
             pose = flange(np.asarray(point.positions)[order])
-            require(min(clearance(pose, plane, others, pieces)) >= MARGIN, '팔 경로 중 그리퍼 간섭')
+            require(min(clearance(pose, plane, obstacles, pieces)) >= MARGIN, '팔 경로 중 그리퍼 간섭')
             if jaw:
                 carried = payload_local @ pose[:3, :3].T + pose[:3, 3]*1000
                 drift = np.linalg.norm(carried[:, :2]-payload[:, :2], axis=1).max()
@@ -121,7 +130,8 @@ def path(planner, start, front, above, target, angle, plane, others, payload):
             animate_jaw(jt, jaw, finish, pose, plane, others)
         display.trajectory.append(tr)
         prev = goal
-    require(np.max(abs(joints-start)) < .008, '정면 복귀 관절 불일치')
+    if return_front:
+        require(np.max(abs(joints-start)) < .008, '정면 복귀 관절 불일치')
     return display, legs
 
 
@@ -133,19 +143,22 @@ def check_closure(pose, plane, others):
             f'전체 개폐 범위 간섭 | 바닥 {floor:.1f} mm, 주변 {gap:.1f} mm')
 
 
-def plan_cycle(node, start, front, choices, plane, payload, *, planner=None):
+def plan_cycle(node, start, front, choices, plane, payload, *, planner=None,
+               entry=None, return_front=True):
     require(choices, '검사 통과 후보 없음')
     if planner is None:
         planner = Planner(node)
-    pose_check(fk_pose(planner, planner.fk, start), front)
-    pose_check(flange(start), front)
+    joints, prev = entry if entry is not None else (start, front)
+    pose_check(fk_pose(planner, planner.fk, joints), prev)
+    pose_check(flange(joints), prev)
     for (_, sign, above, target, angle, others), width in choices:
         mode = f'{sign*30:+d}° 경사' if sign else '복원 파지점'
         for flip in ((1, -1) if sign else (1,)):
             roll = np.diag([flip, flip, 1, 1])
             try:
                 check_closure(target@roll, plane, others)
-                display, legs = path(planner, start, front, above@roll, target@roll, angle, plane, others, payload)
+                display, legs = path(planner, start, front, above@roll, target@roll, angle, plane, others, payload,
+                                     entry=entry, return_front=return_front)
             except ValueError as exc:
                 print(f'{mode} | 손목 반전 {flip < 0} | {exc}')
                 continue
