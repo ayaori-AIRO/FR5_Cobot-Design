@@ -40,6 +40,18 @@ class ConsoleTest(unittest.TestCase):
         self.addCleanup(self.win.deleteLater)
         return self.win
 
+    def test_show_support(self):
+        from unittest.mock import Mock
+        w = self.window()
+        w.box_scene = Mock()
+        w.loading_config = dict(vertices_m=[[-.1,-.1],[.1,-.1],[.1,.1],[-.1,.1]])
+        w.show_inventory(dict(rows=[dict(zone='적재함',id=1,shape='B4',code='N2',
+                                        center=[0,0],pose=0,yaw=0,z=0,top=70)]))
+        marked = len(w.box_scene.data['lines'])
+        w.support_toggle.setChecked(False)
+        self.assertLess(len(w.box_scene.data['lines']),marked)
+        self.assertTrue(w.support_key.isHidden())
+
     def test_loading_view_expansion_and_independent_status(self):
         w=self.window()
         self.assertEqual(len(w.panes),3)

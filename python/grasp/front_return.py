@@ -79,14 +79,14 @@ def check_open_path(q, minimum_z, *, plane=None, obstacles=None, motion=None, fk
     return lowest, floor_gap, obstacle_gap
 
 
-def plan_home(m, camera, pub, config, start, target, *, fine=False):
+def plan_home(m, camera, pub, config, start, target, *, fine=False, scan_speed=False):
     import scanning as sc
     from pick_one import require, segment
     from tilt_rviz import flange
 
     fk = m.node.create_client(sc.GetPositionFK, '/compute_fk')
     require(all(c.wait_for_service(timeout_sec=4.) for c in (m.plan, fk)), 'MoveIt 서비스 없음')
-    req = sc.scan_request(start, target, slow=True)
+    req = sc.scan_request(start, target, slow=fine or not scan_speed)
     for c in req.motion_plan_request.goal_constraints[0].joint_constraints:
         c.tolerance_above = c.tolerance_below = .0002
     res = m.wait(m.plan.call_async(req), 10.).motion_plan_response

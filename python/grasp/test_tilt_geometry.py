@@ -15,6 +15,11 @@ class TiltTest(unittest.TestCase):
         self.plane = np.zeros(3)
         self.data = section(self.pts, self.plane)
 
+    def test_round_object_cannot_use_hex_approach(self):
+        self.assertIsNotNone(self.data)
+        self.assertIsNone(section(self.pts,self.plane,spec=dict(shape='C2',pose=0)))
+        self.assertIsNotNone(section(self.pts,self.plane,spec=dict(shape='HEX3',pose=1)))
+
     def test_symmetric_approaches(self):
         profile = pad_profile()
         self.assertLess(evaluate(self.data[1], profile)[0], 0.)

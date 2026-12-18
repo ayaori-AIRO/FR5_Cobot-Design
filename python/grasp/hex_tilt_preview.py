@@ -1,7 +1,7 @@
 """Cross sections and optional RViz visualization. No robot commands."""
 import argparse
 from functools import partial
-from grasp_planning import alternatives, pick_targets, require
+from grasp_planning import alternatives, face_grasps, pick_targets, require
 import json
 from pathlib import Path
 
@@ -93,7 +93,18 @@ def saved_grasp(folder, number, config, shapes, others, *, search=False, extra=(
         return [choice(row['grasp'], label)]
 
     def options():
-        yield label, row['grasp']
+        report = json.loads((folder/'reconstruction.json').read_text())
+        spec = next((o.get('spec') for o in report['objects'] if o['id']==number),None)
+        saved = row['grasp']
+        depth = round(saved['top_center_mm'][2]-saved['tip_center_mm'][2])
+        for g in face_grasps(spec,shapes[number-1]*1000,others,np.asarray(config['plane']),depth):
+            if g == saved:
+                yield label,saved
+                saved = None
+            else:
+                yield '규격 대향면 정렬',g
+        if saved is not None:
+            yield label, saved
         yield from alternatives(row['grasp'], shapes[number-1]*1000, others, np.asarray(config['plane']))
 
     def checked():
@@ -134,13 +145,15 @@ def review(folder, object_id, rviz, *, execution=False, batch=False):
     shapes = load_shapes(folder)
     clouds = {i: xyz*1000 for i, xyz in enumerate(shapes, 1)}
     extra = saved_obstacles(folder)*1000
+    report = json.loads((folder/'reconstruction.json').read_text())
+    specs = {row['id']:row.get('spec') for row in report['objects']}
     matches = {}
     for number, points in clouds.items():
         if object_id is not None and number != object_id:
             continue
         others = np.vstack([extra, *(p for i,p in clouds.items() if i != number)])
         saved = partial(saved_grasp, folder, number, config, shapes, others, search=batch or execution or rviz, extra=extra/1000)
-        data = section(points, plane)
+        data = section(points, plane, spec=specs.get(number))
         if data is None:
             if batch:
                 print(f'물체 {number} | 일반 수직 파지')

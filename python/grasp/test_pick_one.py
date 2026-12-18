@@ -72,10 +72,14 @@ class PickTest(unittest.TestCase):
                                        'MoveGripper(1,100,20,20)', 4])
 
     def test_no_lift_on_bad_opening(self):
-        for pos in (100, 0, 20):
+        for pos in (100, 0, 3, 97):
             with self.assertRaises(ValueError):
                 self.simulate(pos)
             self.assertNotIn(2, self.events)
+
+    def test_stable_grasp_does_not_measure_width(self):
+        self.simulate(50)
+        self.assertEqual(self.events[-1], 4)
 
     def test_stuck_open(self):
         with self.assertRaisesRegex(ValueError, '닫기 확인 실패.*100% → 100%'):

@@ -257,7 +257,7 @@ class HandlingSpeedTest(unittest.TestCase):
         from pick_one import plan_leg
         for jaw, distance, bottom, expected in (
             (0., .10, False, 1.), (.32, .05, False, .5), (.32, 0., False, .063/.315),
-            (.32, .15, True, 1.), (.32, 0., True, .063/.504),
+            (.32, .225, True, 1.), (.32, 0., True, .063/.756),
         ):
             with self.subTest(jaw=jaw, distance=distance, bottom=bottom):
                 motion, cart = Mock(), Mock()
@@ -267,13 +267,13 @@ class HandlingSpeedTest(unittest.TestCase):
                 reply.solution.joint_trajectory = jt
                 jt.joint_names = list(JOINTS)
                 jt.points = [JointTrajectoryPoint(positions=[x]*6) for x in (0., .063)]
-                jt.points[-1].time_from_start.nanosec = 100_000_000
+                jt.points[-1].time_from_start.nanosec = 50_000_000
                 with patch('pick_one.fk_pose', return_value=np.eye(4)):
                     plan_leg(motion, cart, Mock(), np.zeros(6), np.eye(4), jaw, distance, bottom=bottom)
                 req = cart.call_async.call_args.args[0]
                 self.assertTrue(req.avoid_collisions)
-                self.assertEqual(req.max_velocity_scaling_factor, .16 if bottom else .10)
-                self.assertEqual(req.max_acceleration_scaling_factor, .20 if bottom else .12)
+                self.assertEqual(req.max_velocity_scaling_factor, .24 if bottom else .10)
+                self.assertEqual(req.max_acceleration_scaling_factor, .45 if bottom else .12)
                 t = jt.points[-1].time_from_start
                 self.assertAlmostEqual(t.sec + t.nanosec*1e-9, expected)
 

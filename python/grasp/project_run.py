@@ -3,42 +3,49 @@ import json
 from pathlib import Path
 import cv2
 import numpy as np
-from scipy.spatial import ConvexHull
 
-from packing import (BOX, BUFFER, ROOT, SIZES, area, batch, boundary, choices, inside,
-                     orientations, outline, priority, rotation)
+from packing import (BOX, BUFFER, ROOT, SIZES, batch, boundary, choices,
+                     outline, priority, rotation, contacts, checked_stack, LEVEL_TOL)
 from pick_one import require
+from placement_pose import (carried, confirm_carry, height, mask, observe_item,
+                            validate_placement)
 
 
 RELEASE_GAP_MM = 1.5
 
 
-def height(points, plane):
-    return points[:,2] - points[:,:2]@plane[:2] - plane[2]*1000
+def measured_support(existing, candidate, region, points, levels):
+    """Limit each planned patch to the observed roof before testing all layers."""
+    rows = [*existing,candidate]
+    measured,heights = {},[]
+    count = 0
+    for j,part in contacts(rows,len(existing),region).items():
+        keep = mask(points,part) & (abs(levels-existing[j]['top'])<5)
+        count += keep.sum()
+        if keep.sum()<12:
+            return False
+        hull = cv2.convexHull(np.float32(points[keep,:2])).reshape(-1,2)
+        if cv2.contourArea(hull)<=0:
+            return False
+        measured[j] = hull
+        heights.append(np.median(levels[keep]))
+    if count<40 or not heights or np.ptp(heights)>LEVEL_TOL or abs(max(heights)-candidate['z'])>LEVEL_TOL:
+        return False
+    try:
+        checked_stack(rows,region,measured)
+    except ValueError:
+        return False
+    return True
 
 
-def mask(points, polygon, margin=0):
-    faces = ConvexHull(polygon).equations
-    return np.all(points[:,:2]@faces[:,:2].T+faces[:,2] <= margin,axis=1)
-
-
-def observe_item(item, points, plane):
-    """Only accept a well-observed, level upper patch close to the predicted top."""
-    poly = outline(item,True)
-    delta = height(points,plane)-item['top']
-    inner = mask(points,poly,-3)
-    require(np.count_nonzero(inner & (delta > 10)) < 10, '예상 높이 위에 물체 감지')
-    samples = points[mask(points,poly,8) & (abs(delta)<7)]
-    require(len(samples)>=30, '적재 윗면 깊이 부족')
-    hull = cv2.convexHull(np.float32(samples[:,:2]))
-    require(cv2.intersectConvexConvex(hull,poly)[0] >= .6*area(poly), '적재 윗면 위치·면적 불일치')
-    actual = height(samples,plane)
-    slope = np.linalg.lstsq(samples[:,:2]-samples[:,:2].mean(0),actual-actual.mean(),rcond=None)[0]
-    require(np.linalg.norm(slope)<.10, '배치 기울기 초과')
-    lo,hi = np.percentile(samples[:,:2],[1,99],axis=0)
-    shift = (lo+hi)/2-np.array(item['center'])
-    require(np.linalg.norm(shift)<=5, '배치 중심 오차 초과')
-    return dict(item, center=(np.array(item['center'])+shift).tolist(),top=float(np.median(actual)))
+def verify_grip(row, sorter, send, held):
+    from pick_one import check_held
+    motion = sorter.motion
+    require(not motion.stop.is_set(),'중단 요청')
+    check_held(send,held)
+    measured, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
+    confirm_carry(row,held,measured,np.array(row['transfer_start']))
+    check_held(send,held)
 
 
 def rigid(item, candidate, source, dest, payload):
@@ -140,7 +147,7 @@ class Project:
         for p in plans:
             xy = np.asarray(p['center'])
             poly = outline(p)
-            if any(np.linalg.norm(xy-old)<15 and yaw==p['yaw'] for old,yaw in tried):
+            if any(np.linalg.norm(xy-old)<(15 if zone==BUFFER else 5) and yaw==p['yaw'] for old,yaw in tried):
                 continue
             if not p['z']:
                 if mask(points,poly,12).any():
@@ -148,13 +155,7 @@ class Project:
             else:
                 if np.any((levels>p['z']+6) & mask(points,poly,8)):
                     continue
-                near = points[(abs(levels-p['z'])<5) & mask(points,outline(p,True),1)]
-                if len(near)<40:
-                    continue
-                from scipy.spatial import cKDTree
-                grid = np.mgrid[poly[:,0].min():poly[:,0].max():3,poly[:,1].min():poly[:,1].max():3].reshape(2,-1).T
-                grid = grid[mask(grid,outline(p,True))]
-                if not len(grid) or np.mean(cKDTree(near[:,:2]).query(grid)[0]<4)<.8:
+                if not measured_support(self.in_zone(BOX),p,region,points,levels):
                     continue
             tried.append((xy,p['yaw']))
             period = 60 if item['shape'].startswith('HEX') and not item['pose'] else 180
@@ -166,7 +167,7 @@ class Project:
                 goal = dict(p,zone=zone,yaw=float(angle))
                 move = rigid(item,goal,plane,scene.plane,payload)
                 xyz = payload@move[:3,:3].T + move[:3,3]*1000
-                if not mask(xyz,region,-3).all():
+                if zone==BUFFER and not mask(xyz,region,-3).all():
                     continue
                 hull = cv2.convexHull(np.float32(xyz[:,:2])).reshape(-1,2)
                 if np.any(mask(points,hull,10) & ((levels>p['z']+6) if p['z'] else True)):
@@ -175,6 +176,15 @@ class Project:
 
     def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra):
         from sort_transfer import build_route
+        from bottom_label import transfer_prefix, verify
+        from tilt_execute import recheck
+        item, payload, alignment, estimate = carried(item,legs[1][1],payload)
+        start_pose = transfer_prefix(extra)[-1][1] if extra else legs[2][1]
+        if estimate['turn']:
+            nearby = np.vstack((others,scene.obstacles))
+            recheck(legs,plane,payload,nearby)
+            if extra:
+                verify(extra,legs[1][1],plane,payload,nearby)
         error = '빈 공간 또는 지지면 부족'
         for index,(move,goal) in enumerate(self.candidates(item,zone,scene,plane,payload)):
             require(not sorter.motion.stop.is_set(),'중단 요청')
@@ -184,7 +194,8 @@ class Project:
                 route = build_route(planner,zone,scene,plane,payload,others,sorter.start,sorter.front,
                                     display,legs,extra,move)
                 row = annotated(goal,scene.config)
-                row.update(matrix=move.tolist(),grasp=route.legs[route.release][1].tolist(),
+                row.update(matrix=(move@alignment).tolist(),alignment=estimate,
+                           transfer_start=start_pose.tolist(),grasp=route.legs[route.release][1].tolist(),
                            above=route.legs[route.release+1][1].tolist(),angle=legs[2][2],
                            scan=item.get('scan',self.folder.name))
                 return route,row
@@ -203,10 +214,26 @@ class Project:
     def commit(self, row, sorter, replacing=None):
         from sort_transfer import observe
         if row['zone']==BOX:
-            points = observe(sorter.box,sorter.box_config,sorter.motion,stacked=True)
-            plane = np.asarray(sorter.box_config['plane'])
-            row = annotated(observe_item(row,points,plane),sorter.box_config)
-            require(mask(outline(row),boundary(sorter.box_config)).all(),'실측 물체 경계 이탈')
+            config = sorter.box_config
+            plane = np.asarray(config['plane'])
+            previous = self.in_zone(BOX)
+
+            def measure():
+                points = observe(sorter.box,config,sorter.motion,stacked=True)
+                found = observe_item(row,points,plane,previous)
+                print(f"적재함 #{row['id']} 실측 | 중심 차이 {found['shift_mm']:.1f} mm "
+                      f"· 회전 차이 {found['turn_deg']:+.1f}° · XY {np.round(found['center'],1)}",flush=True)
+                validate_placement(found,previous,config)
+                return found
+
+            actual = measure()
+            if actual['shift_mm']>5 or abs(actual['turn_deg'])>5:
+                second = measure()
+                require(np.linalg.norm(np.subtract(actual['center'],second['center']))<=3
+                        and abs(actual['top']-second['top'])<=3
+                        and abs(actual['yaw']-second['yaw'])<=5,'적재함 연속 실측 불일치')
+                actual = second
+            row = annotated(actual,config)
         if replacing is not None:
             self.rows.remove(replacing)
         else:
@@ -276,6 +303,7 @@ class Project:
             route,row = routes[branch]
             row = dict(row,code=code,width=width)
             self.preview(row)
+            verify_grip(row,sorter,send,held)
             deliver(route,sorter.motion,send,held)
             if row['zone']==BUFFER:
                 sorter.buffer = None
@@ -318,7 +346,7 @@ class Project:
             self.verify_scene(BOX,box)
             actual = observe_item(original,source.obstacles,source.plane)
             offset = np.subtract(actual['center'],original['center'])
-            require(np.linalg.norm(offset)<3 and abs(actual['top']-original['top'])<4,'버퍼 물체 이동 | 재검사 필요')
+            require(np.linalg.norm(offset)<3 and abs(actual['turn_deg'])<=5 and abs(actual['top']-original['top'])<4,'버퍼 물체 이동 | 재검사 필요')
             grasp = np.array(original['grasp'])
             above = np.array(original['above'])
             # The stored release pose is above the supporting plane.
@@ -360,6 +388,7 @@ class Project:
             approve(sorter.confirm,f"버퍼 #{row['id']} 적재 경로 확인")
             self.begin(original['id'])
             def dispatch(held):
+                verify_grip(row,sorter,send,held)
                 deliver(route,sorter.motion,send,held)
                 return True
             execute_cycle(sorter.motion,send,legs,original['width'],sorter.start,sorter.front,

@@ -238,8 +238,8 @@ def grip(send, width=None):
         time.sleep(.15)
         done = gripper_state(send)
         pos = opening(send)
-        good = (3 < pos < 97 and before-pos >= 4 and abs(.95*pos-width) <= 10
-                if close else pos >= 98)
+        # Padded jaws make the reported opening unsuitable for sizing objects.
+        good = (3 < pos < 97 and before-pos >= 4) if close else pos >= 98
         if done == (2 if close else 1) and good:
             stable.append(pos)
             if len(stable) >= 3 and np.ptp(stable[-3:]) <= 1:
@@ -288,7 +288,7 @@ def fk_pose(motion, fk, joints):
 
 
 # MoveIt velocity and acceleration fractions, average flange displacement in m/s.
-BOTTOM_PROFILE = (.16, .20, .150)
+BOTTOM_PROFILE = (.24, .45, .225)
 HANDLING_PROFILE = (.10, .12, .100)
 TRANSIT_PROFILE = (TRAVEL_SCALING, TRAVEL_ACCELERATION, .150)
 

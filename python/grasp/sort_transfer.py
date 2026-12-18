@@ -129,13 +129,24 @@ def height(plane, xy):
     return xy @ plane[:2] + plane[2]*1000
 
 
-def placements(payload, plane, area):
+def placements(payload, plane, area, *, loading=False, cargo=None):
     """Try well separated positions, retaining the original support face."""
+    contact = None
+    if loading and (cargo is not None or len(payload) >= 80):
+        from packing import fit, outline, support_ok, SIZES
+        spec = cargo if cargo is not None else fit(payload, plane)
+        if spec['shape'] in SIZES:
+            contact = outline(spec, True)
     points = area.corners[:, :2]
     sides = ConvexHull(points).equations
     lo, hi = points.min(0), points.max(0)
     grid = np.mgrid[lo[0]:hi[0]:15., lo[1]:hi[1]:15.].reshape(2, -1).T
-    center = (payload[:, :2].min(0)+payload[:, :2].max(0))/2
+    center = (np.asarray(cargo['center']) if cargo is not None else
+              (payload[:, :2].min(0)+payload[:, :2].max(0))/2)
+    aligned = cargo is not None and not cargo['shape'].startswith('C')
+    if aligned:
+        edge_angle = cv2.minAreaRect(np.float32(points))[2]
+        period = 60 if cargo['shape'].startswith('HEX') and not cargo['pose'] else 90
     base = bottom_label.support(payload, plane)
     origin = np.r_[center, height(plane, center)]
     hull = payload[ConvexHull(payload[:, :2]).vertices]
@@ -146,6 +157,10 @@ def placements(payload, plane, area):
         if np.max(sides[:, :2]@xy+sides[:, 2]) > -20:
             continue
         yaw = np.arctan2(*xy[::-1])-np.arctan2(*center[::-1])
+        if aligned:
+            # Choose the sector nearest the radial transfer to limit wrist travel.
+            offset = edge_angle-cargo['yaw']
+            yaw = np.deg2rad(offset + period*round((np.rad2deg(yaw)-offset)/period))
         rot = Rotation.from_euler('z', yaw).as_matrix()
         move = np.eye(4)
         move[:3, :3] = rot
@@ -155,7 +170,8 @@ def placements(payload, plane, area):
         move[2, 3] += 1.5 + np.max(height(area.plane, foot[:, :2])-foot[:, 2])
         footprint = (hull @ rot.T + move[:3, 3])[:, :2]
         edge = -np.max(footprint @ sides[:, :2].T + sides[:, 2])
-        if edge < 12:
+        if edge < 12 and (contact is None or not support_ok(
+                contact @ rot[:2,:2].T + move[:2,3], [points])):
             continue
         radius = np.linalg.norm(footprint-xy, axis=1).max()
         gap = tree.query(xy)[0]-radius if tree else 200.
@@ -215,11 +231,34 @@ class Route:
     release: int = 3
 
 
-def verify_transfer(leg, idx, start, support, source, dest, obstacles, highest):
+def corridor_height(obstacles, waypoints, radius):
+    """Estimate cruise height along the nominal flange path, all inputs in mm."""
+    highest = 0.
+    for a,b in zip(waypoints,waypoints[1:]):
+        delta = b-a
+        offset = obstacles[:,:2]-a
+        fraction = np.clip(offset @ delta / max(delta @ delta, 1e-12), 0., 1.)
+        near = np.linalg.norm(offset-fraction[:,None]*delta,axis=1) <= radius+MARGIN
+        if near.any():
+            highest = max(highest, obstacles[near,2].max())
+    return highest
+
+
+def local_height(obstacles, footprint, floor_z):
+    """Conservative XY bounds of the current tool or load, including clearance."""
+    lo = footprint[:,:2].min(0)-MARGIN
+    hi = footprint[:,:2].max(0)+MARGIN
+    xy = obstacles[:,:2]
+    near = (xy[:,0]>=lo[0]) & (xy[:,0]<=hi[0]) & (xy[:,1]>=lo[1]) & (xy[:,1]<=hi[1])
+    return max(floor_z, obstacles[near,2].max()) if near.any() else floor_z
+
+
+def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, load):
     label, goal, angle, tr = leg
     jt = tr.joint_trajectory
     order = [jt.joint_names.index(j) for j in JOINTS]
     pieces = list(parts(angle))
+    tool = np.vstack(pieces)
     plane = source if idx == 0 else dest
     # Test the full footprint throughout ascent, transit and descent.
     path = np.array([point.positions for point in jt.points])[:, order]
@@ -239,10 +278,15 @@ def verify_transfer(leg, idx, start, support, source, dest, obstacles, highest):
                         f'{label} 수직 이탈')
                 require(np.min(base[:, 2]-height(plane, base[:, :2])) >= -.5, f'{label} 바닥 간섭')
             else:
-                require(base[:, 2].min() >= highest+MARGIN, '이송 중 물체 높이 부족')
+                cargo = bottom_label.transform(load, start, pose)
+                highest = local_height(obstacles, cargo, floor_z)
+                require(cargo[:,2].min() >= highest+MARGIN, '이송 중 물체 높이 부족')
         elif idx >= 5:
-            lowest = min(np.min(p @ pose[2,:3])+pose[2,3]*1000 for p in pieces)
-            require(lowest >= highest+MARGIN, f'{label} 후퇴 여유 부족')
+            world = tool @ pose[:3,:3].T + pose[:3,3]*1000
+            lowest = world[:,2].min()
+            highest = local_height(obstacles, world, floor_z)
+            require(lowest >= highest+MARGIN,
+                    f'{label} 후퇴 여유 부족 | 그리퍼 Z {lowest:.1f} mm, 경로 내 필요 Z {highest+MARGIN:.1f} mm')
 
 
 def build_route(planner, name, area, plane, payload, others, start, front, display, legs, extra, move):
@@ -251,12 +295,22 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
     src_z = np.min(support[:,2])/1000
     placed = payload @ move[:3,:3].T + move[:3,3]*1000
     obstacles = np.vstack((others, area.obstacles))
-    highest = max(placed[:,2].max(), area.corners[:,2].max(), 0.,
-                  obstacles[:,2].max() if len(obstacles) else 0.)
+    floor_z = max(area.corners[:,2].max(), 0.)
+    # Keep the full load envelope, including its hidden underside and tilted sides.
+    load = np.vstack((payload,support))
+    load = load[ConvexHull(load).vertices]
     prefix = bottom_label.transfer_prefix(extra) if extra else []
     source = prefix[-1] if prefix else legs[2]
     joints, prev = endpoint(source), source[1]
     restored_z = prev[2, 3] - grasp[2, 3] + src_z
+    # XY waypoints are independent of cruise height. Use the corridor only
+    # for planning. Verification below always sees the complete scene.
+    trial = poses_for(move, legs, restored_z, src_z, front)
+    waypoints = [trial[i][1][:2,3]*1000 for i in (0,1,2,5,6,7)]
+    tool = np.vstack(list(parts(0))) @ grasp[:3,:3].T
+    radius = max(np.linalg.norm(tool[:,:2],axis=1).max(),
+                 np.linalg.norm(load[:,:2]-waypoints[0],axis=1).max())
+    highest = max(floor_z, placed[:,2].max(), corridor_height(obstacles, waypoints, radius))
     transit_z = max(.17, (highest+50)/1000, restored_z)
     route = poses_for(move, legs, transit_z, src_z, front)
     check_closure(route[3][1], area.plane, obstacles)
@@ -269,12 +323,12 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
     for index, (label, goal) in enumerate(route[first:], start=first):
         angle = legs[2][2] if index <= 3 else 0.
         tr, joints = plan_leg(planner, planner.cart, planner.fk, joints, goal, angle,
-                              np.linalg.norm(prev[:3,3]-goal[:3,3]), transit=index >= 5)
+                              np.linalg.norm(prev[:3,3]-goal[:3,3]), transit=index in (1, 2) or index >= 5)
         pose_check(flange(joints), goal)
         leg = (label, goal, angle, tr)
         # The initial retreat follows the original approach in reverse.
         scene = after_release if index >= 5 else obstacles
-        verify_transfer(leg, index, grasp, support, plane, area.plane, scene, highest)
+        verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load)
         transfers.append(leg)
         copy = deepcopy(tr)
         jt = copy.joint_trajectory
@@ -292,9 +346,9 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
     return Route(name, transfers, preview, obstacles, area.plane, placed, release=3-first)
 
 
-def plan_transfer(planner, name, area, plane, payload, others, start, front, display, legs, extra):
+def plan_transfer(planner, name, area, plane, payload, others, start, front, display, legs, extra, cargo=None):
     error = '경계와 기존 물체 사이에 빈 공간 부족'
-    for count, move in enumerate(placements(payload, plane, area)):
+    for count, move in enumerate(placements(payload, plane, area, loading=name == BOX, cargo=cargo)):
         if count >= 8:
             break
         try:
@@ -342,7 +396,7 @@ def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, fr
     checks = []
     error = None
     for a, b in ((start, q), (q, start)):
-        tr, check = plan_home(motion, fixed, None, config, a, b)
+        tr, check = plan_home(motion, fixed, None, config, a, b, scan_speed=True)
         display.trajectory.append(tr)
         checks.append(check)
     pub.publish(display)
@@ -416,12 +470,25 @@ class Sorter:
             areas[BOX] = Area(self.box_config, observe(self.box, self.box_config, self.motion))
         # A previously placed object remains reserved even if a new view misses it.
         routes = {}
+        cargo = None
+        if payload is not None and len(payload)>=80:
+            from packing import SIZES, fit
+            from placement_pose import carried
+            spec = getattr(self, "specs", {}).get(number) or fit(payload,plane)
+            if spec['shape'] in SIZES:
+                cargo,payload,_,estimate = carried(spec,legs[1][1],payload)
+                if estimate['turn']:
+                    from tilt_execute import recheck
+                    nearby = np.vstack([others,*(a.obstacles for a in areas.values())])
+                    recheck(legs,plane,payload,nearby)
+                    if extra:
+                        bottom_label.verify(extra,legs[1][1],plane,payload,nearby)
         for name, area in areas.items():
             all_points = np.vstack([others, *(a.obstacles for k, a in areas.items() if k != name),
                                     *(p for k, group in self.reserved.items() if k != name for p in group)])
             scene = Area(area.config, np.vstack([area.obstacles, *self.reserved[name]]))
             routes[name] = plan_transfer(planner, name, scene, plane, payload, all_points,
-                                         self.start, self.front, display, legs, extra)
+                                         self.start, self.front, display, legs, extra, cargo)
         previews = [(k, r.display) for k, r in routes.items()]
         if destination(code) == ORIGINAL:
             previews.append((ORIGINAL, display))
@@ -439,6 +506,11 @@ class Sorter:
             if name == ORIGINAL:
                 return False
             route = routes[name]
+            if cargo is not None:
+                from project_run import verify_grip
+                start_pose = bottom_label.transfer_prefix(extra)[-1][1] if extra else legs[2][1]
+                verify_grip(dict(cargo,id=number,alignment=estimate,transfer_start=start_pose),
+                            self,send,held)
             deliver(route, self.motion, send, held)
             self.reserved[name].append(route.placed)
             if name == BUFFER:

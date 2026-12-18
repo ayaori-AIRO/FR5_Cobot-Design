@@ -346,6 +346,12 @@ class Console(QMainWindow):
         content.addWidget(self.inventory)
         layout.addLayout(content,1)
         layout.addWidget(QLabel('일반 · 파랑      중량 · 노랑      취급주의 · 빨강      |      높이는 적재함 또는 버퍼 바닥 기준'))
+        self.support_toggle = QCheckBox('추정 무게중심과 지지 영역 표시')
+        self.support_toggle.setChecked(True)
+        layout.addWidget(self.support_toggle)
+        self.support_key = QLabel('초록 십자  물체 중심    ·    노랑 원  합성 중심 투영    ·    파랑  지지 영역    ·    빨강  여유 부족')
+        layout.addWidget(self.support_key)
+        self.support_toggle.toggled.connect(lambda _: self.show_inventory(self.inventory_data))
         self.tabs.addTab(page, '적재 현황')
         self.show_inventory(json.loads(self.state_path.read_text()) if self.state_path.exists() else {})
 
@@ -443,6 +449,9 @@ class Console(QMainWindow):
     def show_inventory(self, data):
         from packing import BOX, BUFFER
         from loading_view import packing_scene
+        self.inventory_data = data
+        show_support = self.support_toggle.isChecked()
+        self.support_key.setVisible(show_support)
         rows = data.get('rows', [])
         sim = data.get('simulation', False)
         self.overlay_rows = [] if sim else rows + data.get('next', [])
@@ -456,7 +465,7 @@ class Console(QMainWindow):
             [f"{p['zone']}  #{p['id']}  {p['shape']}  {p['code']}  {p['top']:.0f} mm" for p in packed+held]
             + [f"보류  #{p['id']}  {p['shape']}  {p['code']}" for p in data.get('pending',[])]))
         if self.box_scene is not None and self.loading_config:
-            self.box_scene.data = packing_scene(self.loading_config, packed)
+            self.box_scene.data = packing_scene(self.loading_config, packed, show_support)
             self.box_scene.redraw()
 
     def reset_project(self):

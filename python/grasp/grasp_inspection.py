@@ -81,8 +81,8 @@ def gripper(pose, q):
         yield mesh.paint_uniform_color(COLORS[NAMES.index(name)])
 
 
-def poses(points, plane, grasp, highest):
-    data = section(points, plane)
+def poses(points, plane, grasp, highest, spec=None):
+    data = section(points, plane, spec=spec)
     if data is not None:
         radius = data[1]/2
         ratio = (radius-PIVOT+PAD_OFFSET)/ARM
@@ -120,7 +120,7 @@ class Inspector:
         self.options = {}
         for row in sorted(rows, key=lambda r: r['id']):
             i = row['id']
-            choices = list(poses(self.points[i], plane, row['grasp'], highest))
+            choices = list(poses(self.points[i], plane, row['grasp'], highest, row.get('spec')))
             if choices:
                 self.options[i] = choices
         if number is None:

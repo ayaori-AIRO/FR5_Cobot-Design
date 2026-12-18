@@ -45,7 +45,7 @@ def overlay(image, config, rows):
     return out
 
 
-def packing_scene(config, rows):
+def packing_scene(config, rows, show_support=False):
     from packing import boundary, outline
     base = boundary(config)
     center = np.r_[base.mean(0), 0.]
@@ -74,6 +74,28 @@ def packing_scene(config, rows):
                     vertices.extend((a,b))
                     colors.extend((color,color))
             prev = xyz
+    if show_support and rows:
+        from packing import stack_report, MIN_MARGIN
+        try:
+            states = stack_report(rows,base)
+        except ValueError:
+            # Historical records can lack support under the current rules.
+            states = [None]*len(rows)
+        theta = np.arange(24)*np.pi/12
+        ring = 5*np.column_stack((np.cos(theta),np.sin(theta)))
+        for item,state in zip(rows,states):
+            z = item['z']+.5
+            xy = np.asarray(item['center'])
+            for delta in np.eye(2)*4:
+                wire([xy-delta,xy+delta],z,[.1,1.,.35])
+            if state is None:
+                wire(outline(item,True),z,[1.,.1,.1])
+                continue
+            color = [.2,.48,1.] if state['margin']>=MIN_MARGIN else [1.,.1,.1]
+            wire(state['hull'],z,color)
+            for part in state['parts'].values():
+                wire(part,z,[.2,.9,1.])
+            wire(ring+state['center'],z,[1.,.94,.05])
     center[2] = max((r['top'] for r in rows),default=0.)/2
     radius = np.linalg.norm(np.asarray(vertices)-center,axis=1).max()
     return dict(center=center, radius=radius*1.25, lines=np.float32(vertices),lines_rgb=np.float32(colors))

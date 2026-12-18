@@ -18,6 +18,119 @@ def unit(key='B1', code='N1'):
     return dict(id=1,shape=key,code=code,pose=0,yaw=0,center=[0.,0.])
 
 
+class StabilityTest(unittest.TestCase):
+    region = np.float32([[-100,-100],[100,-100],[100,100],[-100,100]])
+
+    def row(self,key,x,z,pose=0,code='N1'):
+        return dict(unit(key,code),center=[x,0],z=z,top=z+orientations(key)[pose][2],pose=pose)
+
+    def test_b6_on_b1_and_depth(self):
+        from packing import checked_stack,volume
+        from project_run import measured_support
+        a,b = self.row('B1',0,0),self.row('B6',0,40,1)
+        state = checked_stack([a,b],self.region)[1]
+        self.assertAlmostEqual(state['fraction'],3150/6600)
+        self.assertEqual(state['margin'],22.5)
+        self.assertAlmostEqual(volume('B6')/volume('B1'),396/126)
+        plans = choices(b,self.region,[a],fixed=True)
+        self.assertTrue(any(r['z']==40 and r['yaw']%180==0 for r in plans))
+        pts = np.mgrid[-22:23:2,-35:36:2,40:41].reshape(3,-1).T
+        self.assertTrue(measured_support([a],b,self.region,pts,pts[:,2]))
+        self.assertFalse(measured_support([a],b,self.region,pts[:100],pts[:100,2]))
+
+    def test_uncertainty_and_label_independence(self):
+        from packing import checked_stack,stack_report
+        rows = [self.row('B4',80,0),self.row('B4',98,70)]
+        state = stack_report(rows,self.region)
+        self.assertAlmostEqual(state[0]['center'][0],89)
+        self.assertLess(state[0]['margin'],10)
+        with self.assertRaises(ValueError):
+            checked_stack(rows,self.region)
+        rows[0]['code']='H2'
+        np.testing.assert_allclose(stack_report(rows,self.region)[0]['center'],state[0]['center'])
+
+    def test_new_load_invalidates_lowest_layer(self):
+        from packing import checked_stack
+        a,b,c = [self.row('B4',x,z) for x,z in [(77,0),(92,70),(107,140)]]
+        checked_stack([a,b],self.region)
+        with self.assertRaisesRegex(ValueError,'지지 여유'):
+            checked_stack([a,b,c],self.region)
+
+    def test_bridge_depth_and_height(self):
+        from packing import checked_stack
+        from project_run import measured_support
+        bases = [self.row('B1',x,0) for x in (-37,37)]
+        top = self.row('B6',0,40,1)
+        top.update(yaw=90)
+        states = checked_stack(bases+[top],self.region)
+        self.assertEqual(len(states[-1]['parts']),2)
+        self.assertAlmostEqual(states[0]['center'][0],-states[1]['center'][0])
+        pts = np.mgrid[17:55:2,-27:28:2,40:41].reshape(3,-1).T
+        self.assertFalse(measured_support(bases,top,self.region,pts,pts[:,2]))
+        pts = np.vstack([pts,pts*[-1,1,1]])
+        self.assertTrue(measured_support(bases,top,self.region,pts,pts[:,2]))
+        pts[len(pts)//2:,2] -= 3
+        self.assertFalse(measured_support(bases,top,self.region,pts,pts[:,2]))
+        bases[0]['top'] -= 2
+        checked_stack(bases+[top],self.region)
+        bases[0]['top'] -= 1
+        with self.assertRaises(ValueError):
+            checked_stack(bases+[top],self.region)
+
+    def test_cylinder_roof_and_floor_margin(self):
+        from packing import checked_stack
+        checked_stack([self.row('C1',0,0),self.row('B4',0,80)],self.region)
+        checked_stack([self.row('B4',90,0)],self.region)
+        with self.assertRaises(ValueError):
+            checked_stack([self.row('B4',91,0)],self.region)
+
+
+class TopViewTest(unittest.TestCase):
+    @staticmethod
+    def frame(points, image):
+        from types import SimpleNamespace
+        pose = np.diag([1.,-1.,-1.,1.])
+        pose[2,3] = 1.06
+        camera = SimpleNamespace(intrinsic_matrix=np.array([[1000,0,80],[0,1000,80],[0,0,1]]))
+        return (points/1000,{0:SimpleNamespace(pixels=np.arange(len(points)))},
+                image,None,camera,pose)
+
+    def test_round_rim_and_overhead_depth_required(self):
+        import cv2
+        from packing import fit_scan
+        from tilt_geometry import section
+        x,y = np.mgrid[-32:33,-32:33]
+        disk = x*x+y*y<=32**2
+        cloud = np.column_stack((x[disk],y[disk],np.full(disk.sum(),60.)))
+        image = np.zeros((160,160,3),np.uint8)
+        plane = np.zeros(3)
+        with patch('packing.fit',return_value=dict(shape='unknown',height=61.)):
+            frame = self.frame(cloud,image)
+            self.assertEqual(fit_scan(cloud,plane,frame,0)['shape'],'unknown')
+            cv2.circle(image,(80,80),32,(255,255,255),-1)
+            self.assertEqual(fit_scan(cloud,plane,frame,1)['shape'],'unknown')
+            result = fit_scan(cloud,plane,frame,0)
+            self.assertEqual(result['shape'],'C2')
+            self.assertIsNone(section(cloud,plane,spec=result))
+            image[:] = 255-image
+            self.assertEqual(fit_scan(cloud,plane,frame,0)['shape'],'C2')
+            square = np.column_stack((x.ravel(),y.ravel(),np.full(x.size,60.)))
+            self.assertEqual(fit_scan(square,plane,self.frame(square,image),0)['shape'],'unknown')
+
+    def test_two_sloping_shoulders_required(self):
+        from packing import fit_scan
+        x,y = np.mgrid[-35:36,-30:31].reshape(2,-1)
+        z = 52-np.sqrt(3)*np.maximum(0,abs(y)-15)
+        cloud = np.column_stack((x,y,z))
+        frame = self.frame(cloud,None)
+        with patch('packing.fit',return_value=dict(shape='unknown',height=52.)):
+            result = fit_scan(cloud,np.zeros(3),frame,0)
+            self.assertEqual((result['shape'],result['pose']),('HEX1',1))
+            flat = cloud.copy()
+            flat[y<0,2] = 52
+            self.assertEqual(fit_scan(flat,np.zeros(3),frame,0)['shape'],'unknown')
+
+
 class GeometryTest(unittest.TestCase):
     def test_catalog(self):
         self.assertEqual(len(SIZES),13)

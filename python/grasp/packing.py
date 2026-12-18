@@ -152,6 +152,91 @@ def fit(points, plane):
                 height=round(top,1), error=round(score,2), separation=round(other-score,2), **evidence)
 
 
+def circle_rim(center, diameter, height, plane, rgb, k, pose):
+    """Match the projected top rim in the registered RGB frame, independent of colour."""
+    edges = cv2.Canny(cv2.GaussianBlur(rgb,(3,3),0),20,50)
+    distance = cv2.distanceTransform(255-edges,cv2.DIST_L2,5)
+    angles = np.deg2rad(np.arange(0,360,3))
+    rim = np.column_stack((np.cos(angles),np.sin(angles)))*diameter/2
+    # Allow small RGB-depth registration errors only for scoring the rim.
+    offsets = np.mgrid[-5:6,-5:6].reshape(2,-1).T
+    xy = (center+offsets[:,None,:]+rim).reshape(-1,2)
+    xyz = np.column_stack((xy,xy@plane[:2]+plane[2]*1000+height))
+    uv = (xyz/1000-pose[:3,3])@pose[:3,:3]@k.T
+    if np.any(uv[:,2]<=0):
+        return False
+    pixels = np.rint(uv[:,:2]/uv[:,2:]).astype(int)
+    x,y = pixels.T
+    visible = (x>=0)&(x<rgb.shape[1])&(y>=0)&(y<rgb.shape[0])
+    hits = np.zeros(len(x),bool)
+    hits[visible] = distance[y[visible],x[visible]]<=2
+    quadrants = hits.reshape(len(offsets),4,-1).mean(axis=2)
+    return bool(np.any((quadrants.min(1)>=.75)&(quadrants.mean(1)>=.90)))
+
+
+def fit_scan(points, plane, frame, index):
+    """Cross-check fused shape using only its matched overhead observation."""
+    result = fit(points,plane)
+    if frame is None or index not in frame[1]:
+        return result
+    xyz,matched,rgb,_,intrinsic,pose = frame[:6]
+    view = xyz[matched[index].pixels]*1000
+    view = view[np.isfinite(view).all(1)]
+    if len(view)<180:
+        return result
+    z = view[:,2]-view[:,:2]@plane[:2]-plane[2]*1000
+    roof = float(np.percentile(z,92))
+    surface = view[z>=roof-4,:2]
+    if len(surface)<120 or abs(roof-result['height'])>6:
+        return result
+    xy = points[:,:2]
+    h = points[:,2]-xy@plane[:2]-plane[2]*1000
+    a = np.deg2rad(np.arange(0,180,3))
+    axes = np.array([np.cos(a),np.sin(a)])
+    widths = np.ptp(np.percentile(view[:,:2]@axes,[1,99],axis=0),axis=0)
+    diameter = float(np.median(widths))
+    if (np.ptp(widths)<=.08*diameter and len(surface)>=len(view)*.6):
+        center = np.percentile(xy,[1,99],axis=0).mean(0)
+        for key,(d,height) in ((k,v) for k,v in SIZES.items() if k.startswith('C')):
+            if (abs(roof-height)<=6 and abs(diameter-d)<=5
+                    and np.linalg.norm(center-np.median(surface,axis=0))<=9
+                    and circle_rim(np.median(surface,axis=0),d,roof,plane,rgb,
+                                   intrinsic.intrinsic_matrix,pose)):
+                return dict(shape=key,pose=0,yaw=0,center=center.tolist(),height=result['height'],
+                            method='top_rgb_depth',diameter_mm=round(diameter,1))
+    if result['shape'].startswith('HEX') and result['pose']==1:
+        return result
+    # A lying regular hexagon has a narrow flat roof. Require both sloped
+    # shoulders across the middle of the merged cloud as independent evidence.
+    rect = cv2.minAreaRect(np.float32(xy))
+    for yaw in (rect[2],rect[2]+90):
+        R = rotation(yaw)
+        uv = xy@R.T
+        lo,hi = np.percentile(uv,[2,98],axis=0)
+        center = (lo+hi)/2
+        x,y = (uv-center).T
+        span = np.ptp(np.percentile(surface@R.T,[1,99],axis=0),axis=0)
+        for key,(d,length) in ((k,v) for k,v in SIZES.items() if k.startswith('HEX')):
+            if (abs(roof-d)>4 or abs(hi[0]-lo[0]-length)>10
+                    or abs(hi[1]-lo[1]-2*d/math.sqrt(3))>7
+                    or not .75*length<=span[0]<=1.1*length or not .42*d<=span[1]<=.83*d):
+                continue
+            def slope(sign):
+                levels = []
+                for radius in (.12,.38,.50):
+                    band = h[(abs(x)<.28*length)&(abs(sign*y/d-radius)<.04)]
+                    if len(band)<12:
+                        return False
+                    levels.append(np.median(band))
+                flat,mid,outer = levels
+                return (abs(flat-roof)<5 and flat-mid>2 and mid-outer>3
+                        and .15*d<flat-outer<.56*d)
+            if slope(-1) and slope(1):
+                return dict(shape=key,pose=1,yaw=float(yaw),center=(center@R).tolist(),
+                            height=result['height'],method='top_and_shoulders')
+    return result
+
+
 def inside(poly, xy, margin=0):
     return cv2.pointPolygonTest(np.float32(poly), tuple(map(float, xy)), True) >= margin
 
@@ -168,16 +253,115 @@ def outline(item, contact=False):
     return np.float32(footprint(item['shape'], item['pose'], contact) @ rotation(item['yaw']) + item['center'])
 
 
+MIN_MARGIN = 10.  # mm
+LEVEL_TOL = 2.  # mm
+MASS_ERROR = .25  # assumed relative uncertainty, not a measured bound
+
+
+def volume(shape):
+    """Relative mass proxy in cubic mm. Label and orientation are irrelevant."""
+    size = SIZES[shape]
+    if shape.startswith('B'):
+        return math.prod(size)
+    d,h = size
+    return d*d*h*(math.pi/4 if shape.startswith('C') else math.sqrt(3)/2)
+
+
+def patch(base, face):
+    size, poly = cv2.intersectConvexConvex(np.float32(base), np.float32(face))
+    if size > 0 and poly is not None and np.isfinite(poly).all():
+        return cv2.convexHull(poly).reshape(-1,2)
+
+
+def support_metrics(base, supports):
+    patches = [part for face in supports if (part := patch(base,face)) is not None]
+    if not patches:
+        return 0., -np.inf
+    hull = cv2.convexHull(np.vstack(patches))
+    margin = cv2.pointPolygonTest(hull, tuple(map(float,np.mean(base,axis=0))), True)
+    return sum(area(p) for p in patches)/area(base), margin
+
+
 def support_ok(base, supports):
-    patches = []
-    for top in supports:
-        size, poly = cv2.intersectConvexConvex(np.float32(base), np.float32(top))
-        if size > 0:
-            patches.append(poly)
-    if not patches or sum(area(p) for p in patches) < .80*area(base):
-        return False
-    # Equal-level supports must be disjoint, so areas cannot double-count.
-    return inside(cv2.convexHull(np.vstack(patches)), np.mean(base, axis=0), 3.)
+    return support_metrics(base,supports)[1] >= MIN_MARGIN
+
+
+def contacts(rows, i, region):
+    row = rows[i]
+    base = outline(row,True)
+    if not row['z']:
+        part = patch(base,region)
+        return {} if part is None else {None:part}
+    parts = {}
+    for j,lower in enumerate(rows):
+        if (lower['z'] < row['z'] and lower['code'][0] in 'NH'
+                and abs(lower['top']-row['z']) <= LEVEL_TOL):
+            part = patch(base,outline(lower,True))
+            if part is not None:
+                parts[j] = part
+    if parts and np.ptp([rows[j]['top'] for j in parts]) > LEVEL_TOL:
+        return {}
+    return parts
+
+
+def split_load(parts, loads):
+    """Preserve vertical force and XY moments, without counting a bridge twice."""
+    if len(parts)==1:
+        yield next(iter(parts)), loads
+        return
+    # A feasible compressive reaction for each independent load. Prefer
+    # interior reactions using the contact centroids, then use the vertices.
+    from scipy.optimize import linprog
+    vertices = np.vstack(list(parts.values()))
+    centers = np.array([p.mean(0) for p in parts.values()])
+    sites = np.vstack((centers,vertices))
+    owners = list(parts)+[j for j,p in parts.items() for _ in p]
+    for mass,xy in loads:
+        sol = linprog(np.r_[np.zeros(len(parts)),np.ones(len(vertices))],
+                      A_eq=np.vstack((sites.T,np.ones(len(sites)))),b_eq=[*xy,1.],
+                      method='highs')
+        if not sol.success:
+            raise ValueError('복수 지지면 하중 분배 불가')
+        for j in parts:
+            weights = sol.x*(np.asarray(owners)==j)
+            share = weights.sum()
+            if share > 1e-10:
+                yield j, [(mass*share,weights@sites/share)]
+
+
+def stack_report(rows, region, measured=None):
+    """Top-down reactions. Index by row position, independent of object IDs."""
+    loads = [[(volume(r['shape']),np.asarray(r['center'],float))] for r in rows]
+    report = [None]*len(rows)
+    for i in sorted(range(len(rows)),key=lambda k:rows[k]['z'],reverse=True):
+        parts = measured if measured is not None and i==len(rows)-1 else contacts(rows,i,region)
+        if not parts:
+            raise ValueError(f"#{rows[i].get('id','?')} 지지면 없음")
+        hull = cv2.convexHull(np.vstack(list(parts.values()))).reshape(-1,2)
+        weights,xy = map(np.asarray,zip(*loads[i]))
+        center = np.average(xy,axis=0,weights=weights)
+        edges = np.roll(hull,-1,axis=0)-hull
+        normals = np.column_stack((-edges[:,1],edges[:,0]))/np.linalg.norm(edges,axis=1)[:,None]
+        distance = (xy@normals.T - np.sum(hull*normals,axis=1))
+        # For each edge minimize the restoring moment around its 10 mm inset.
+        # Positive contributions use low mass, negative ones use high mass.
+        worst = weights[:,None]*np.where(distance<MIN_MARGIN,1+MASS_ERROR,1-MASS_ERROR)
+        margin = float(np.min((worst*distance).sum(0)/worst.sum(0)))
+        fraction = sum(area(p) for p in parts.values())/area(outline(rows[i],True))
+        report[i] = dict(center=center,margin=margin,hull=hull,parts=parts,fraction=fraction)
+        if rows[i]['z'] and margin>=MIN_MARGIN:
+            for j,transmitted in split_load(parts,loads[i]):
+                loads[j].extend(transmitted)
+    return report
+
+
+def checked_stack(rows, region, measured=None):
+    report = stack_report(rows,region,measured)
+    for row,state in zip(rows,report):
+        if not state['margin'] >= MIN_MARGIN:
+            raise ValueError(f"#{row.get('id','?')} 합성 중심 지지 여유 부족 | "
+                             f"{state['margin']:.1f} mm / 기준 {MIN_MARGIN:g} mm")
+    return report
 
 
 def choices(item, region, placed, *, buffer=False, fixed=False, gap=4.):
@@ -196,8 +380,10 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=4.):
     sites = [(np.array(p['center']),p['top']) for p in tops]
     for i,p in enumerate(tops):
         for q in tops[:i]:
-            if abs(p['top']-q['top']) <= 1:
+            if abs(p['top']-q['top']) <= LEVEL_TOL:
                 sites.append(((np.array(p['center'])+q['center'])/2,max(p['top'], q['top'])))
+    if placed and not buffer:
+        checked_stack(placed,region)
     found = []
     for pose, (_,_,height) in enumerate(orientations(code)):
         if fixed and pose != item['pose']:
@@ -210,35 +396,59 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=4.):
             bottom = footprint(code, pose, True)@rotation(yaw)
             lo = bounds.min(0)-local.min(0)+gap+2
             hi = bounds.max(0)-local.max(0)-gap-2
-            if np.any(lo>hi):
+            if buffer and np.any(lo>hi):
                 continue
-            grid = [np.linspace(a,b,1+math.ceil((b-a)/16)) for a,b in zip(lo,hi)]
+            grid = [np.linspace(a,b,1+math.ceil((b-a)/16)) if a<=b else np.array([(a+b)/2])
+                    for a,b in zip(lo,hi)]
+            if not buffer:
+                # Keep the interior grid and add edge sites based on the actual
+                # contact face, which is narrower on a horizontal hex prism.
+                inset = np.minimum(MIN_MARGIN+2., .5*np.ptp(bottom@axis.T,axis=0))
+                grid = [np.unique(np.r_[g,a,b]) for g,a,b in
+                        zip(grid,bounds.min(0)+inset,bounds.max(0)-inset)]
             floor = [(xy@axis+center, 0.) for xy in np.array(np.meshgrid(*grid)).reshape(2,-1).T]
             offsets = np.array([[gap,gap],[gap,-gap],[-gap,gap],[-gap,-gap]])
             padded = cv2.convexHull(np.float32((poly[:,None,:]+offsets).reshape(-1,2))).reshape(-1,2)
             for xy,z in sites+floor:
                 shape = np.float32(poly+xy)
-                if not all(inside(region,pt,gap) for pt in shape):
+                interior = all(inside(region,pt,gap) for pt in shape)
+                if buffer and not interior:
                     continue
-
-                if z:
-                    if any(p['code'].startswith('F') and overlap(shape,other)>0 for p,other,_ in scene):
-                        continue
-                    support = [face for p,_,face in scene if abs(p['top']-z)<=1 and p['code'][0] in 'NH']
-                    if not support_ok(bottom+xy,support):
-                        continue
+                if z and any(p['code'].startswith('F') and overlap(shape,other)>0 for p,other,_ in scene):
+                    continue
                 # Keep clearance to neighbours along the insertion column.
                 expanded = np.float32(padded+xy)
                 if any(p['top'] > z+1 and overlap(expanded,other)>0 for p,other,_ in scene):
                     continue
+                candidate = dict(item,pose=pose,yaw=yaw,center=xy.tolist(),z=float(z),
+                                 top=float(z+height))
+                # Inradius of the centred contact face, including round and hexagonal roofs.
+                fraction,margin = 1., cv2.pointPolygonTest(np.float32(bottom),(0.,0.),True)
+                if z:
+                    try:
+                        state = checked_stack([*placed,candidate],region)[-1]
+                    except ValueError:
+                        continue
+                    fraction,margin = state['fraction'],state['margin']
+                elif not interior:
+                    fraction,margin = support_metrics(bottom+xy,[region])
+                    if not margin >= MIN_MARGIN:
+                        continue
+                if not buffer and margin < MIN_MARGIN:
+                    continue
                 score = (100 if z else 0) - (0 if z else area(shape)*.002) - .065*(z+height)
                 score += .035*np.linalg.norm(xy-center)
+                if not buffer:
+                    score += (.001*area(bottom) if label[0]!='F' else 0.) + .12*margin + fraction
+                    if 'center' in item:
+                        score -= .001*np.linalg.norm(xy-item['center'])
+                if not interior:
+                    score -= 10.  # Prefer more tolerance when room is available.
                 if code.startswith('HEX') and pose:
                     score -= 12
                 if pose != item.get('pose',0):
                     score -= 1.
-                found.append(dict(item, pose=pose,yaw=yaw,center=xy.tolist(),z=float(z),
-                                  top=float(z+height),score=float(score)))
+                found.append(dict(candidate,score=float(score)))
     return sorted(found,key=lambda p:-p['score'])
 
 

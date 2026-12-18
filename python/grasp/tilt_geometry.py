@@ -44,8 +44,11 @@ def dense_ends(layer, axial, transverse, center, side, top):
     return np.array(ends)
 
 
-def section(points, plane):
+def section(points, plane, *, spec=None):
     """Estimate a flat-resting regular hex from three upper slices, in mm."""
+    if spec and spec.get('shape','unknown') != 'unknown':
+        if not spec['shape'].startswith('HEX') or not spec['pose']:
+            return None
     if len(points) < 150 or not np.isfinite(points).all():
         return None
     h = points[:, 2] - points[:, :2] @ plane[:2] - 1000*plane[2]

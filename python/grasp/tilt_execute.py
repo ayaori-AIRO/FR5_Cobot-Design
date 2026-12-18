@@ -395,6 +395,9 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         if stop is not None:
             motion.stop = stop
         sorter = Sorter(node, codes, motion, config, start, front, pub, confirm, project=project) if sorting else None
+        if sorter is not None and project is None:
+            report = json.loads((folder/'reconstruction.json').read_text())
+            sorter.specs = {r['id']:r.get('spec') for r in report['objects']}
         report_scene_mode(live_check)
         camera = Camera(node, depth_only=True) if live_check else None
         wrist = (Camera(node, "wrist", depth_only=True, queue_size=2*DEPTH_FRAMES)

@@ -208,12 +208,40 @@ def lateral_alternatives(points, others, plane, depth, yaw, tip):
         yield '다른 접촉면', g
 
 
+def face_grasps(spec,points,others,plane,max_depth):
+    """Refit contacts on catalogue face normals before considering oblique grips."""
+    from packing import SIZES, orientations
+    if not spec or spec['shape'] not in SIZES or spec['shape'].startswith('C'):
+        return
+    key,pose,yaw = spec['shape'],spec['pose'],spec['yaw']
+    w,d,_ = orientations(key)[pose]
+    if key.startswith('B'):
+        axes = [(yaw,w),(yaw+90,d)]
+    elif pose:
+        axes = [(yaw,w)]  # end faces, after inclined candidates
+    else:
+        axes = [(yaw+a,SIZES[key][0]) for a in (30,90,150)]
+    for depth in GRASP_DEPTHS_MM:
+        if depth > max_depth:
+            continue
+        valid = []
+        for axis,width in axes:
+            if width>OPEN-8:
+                continue
+            grasp = candidate(points,others,plane,depth,[float(axis%180)])
+            if grasp and abs(grasp['width_mm']-width)<=10:
+                valid.append(grasp)
+        yield from sorted(valid,key=lambda g:-g['score'])
+
+
 def plan(folder, clouds, config, *, extra=()):
     arrays = [np.asarray(cloud.points)*1000 for cloud in clouds]
     objects = []
     with np.load(folder/'top.npz') as top_view:
         top_args = tuple(top_view[key] for key in ('bgr', 'k', 'd', 'base_T_optical'))
-    top_args[-1][:3, 3] += json.loads((folder/"reconstruction.json").read_text())["views"]["top"]["translation_m"]
+    report = json.loads((folder/"reconstruction.json").read_text())
+    specs = {r['id']:r.get('spec') for r in report['objects']}
+    top_args[-1][:3, 3] += report["views"]["top"]["translation_m"]
     for i, points in enumerate(arrays):
         others = np.vstack([np.asarray(extra).reshape(-1, 3), *arrays[:i], *arrays[i+1:]])
         top = np.percentile(points[:, 2], 97)
@@ -224,11 +252,14 @@ def plan(folder, clouds, config, *, extra=()):
             axes = hex_axes(*top_args, np.r_[center, top])
             if axes is not None:
                 print(f'물체 {i+1} | 육각 윤곽 대향면 닫힘축 후보 {axes}°')
-        for depth in GRASP_DEPTHS_MM:
-            grasp = candidate(points, others, np.asarray(config["plane"]), depth, axes)
-            if grasp:
-                break
-        objects.append(dict(id=i+1, grasp=grasp))
+        plane = np.asarray(config["plane"])
+        grasp = next(face_grasps(specs.get(i+1),points,others,plane,max(GRASP_DEPTHS_MM)),None)
+        if not grasp:
+            for depth in GRASP_DEPTHS_MM:
+                grasp = candidate(points, others, plane, depth, axes)
+                if grasp:
+                    break
+        objects.append(dict(id=i+1, grasp=grasp, spec=specs.get(i+1)))
     objects.sort(key=lambda item: (item['grasp'] or {'score': -1})['score'], reverse=True)
     for item in objects:
         g = item['grasp']
@@ -292,7 +323,7 @@ def markers(objects, clouds, plane, *, extra=()):
     for item in objects:
         number = item['id']
         i = number-1  # Objects are score-sorted, clouds are in scan ID order.
-        data = section(arrays[i], plane)
+        data = section(arrays[i], plane, spec=item.get("spec"))
         if data is not None:
             others = np.vstack([np.asarray(extra).reshape(-1, 3), *arrays[:i], *arrays[i+1:]])
             choices = candidates(data, plane, others, profile)

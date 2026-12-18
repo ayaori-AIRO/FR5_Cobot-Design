@@ -11,6 +11,40 @@ import sort_transfer as s
 
 
 class SortTest(unittest.TestCase):
+    def test_cruise_height_uses_segment_not_entire_scene(self):
+        path = np.array([[0.,0.], [0.,0.], [500.,0.]])
+        points = np.array([[250.,400.,380.], [250.,49.,120.], [0.,0.,50.]])
+        self.assertEqual(s.corridor_height(points,path,40.),120.)
+        self.assertEqual(s.corridor_height(points[:1],path,40.),0.)
+        self.assertEqual(s.corridor_height(points[:0],path,40.),0.)
+
+    def verify_segment(self, stage, points):
+        def pose(joints):
+            m = np.eye(4)
+            m[:3,3] = [joints[0],0.,.2]
+            return m
+        samples = [SimpleNamespace(positions=[x]+[0.]*(len(s.JOINTS)-1)) for x in (0.,.2)]
+        tr = SimpleNamespace(joint_trajectory=SimpleNamespace(joint_names=s.JOINTS,points=samples))
+        piece = np.array([[-10.,-10.,-100.],[10.,10.,0.]])
+        load = np.array([[-25.,-25.,50.],[25.,25.,90.]])
+        with patch.object(s,'parts',return_value=[piece]), patch.object(s,'flange',side_effect=pose):
+            s.verify_transfer(('경로',pose([.2]),0.,tr),stage,pose([0.]),load,
+                              np.zeros(3),np.zeros(3),np.array(points),0.,load)
+
+    def test_high_stack_outside_path_and_obstacle_at_midpoint(self):
+        for stage in (1,2,5,6,7):
+            with self.subTest(stage=stage):
+                self.verify_segment(stage,[[100.,400.,380.]])
+                with self.assertRaisesRegex(ValueError,'높이 부족|후퇴 여유 부족'):
+                    self.verify_segment(stage,[[100.,0.,380.]])
+
+    def test_post_release_margin_and_collision(self):
+        self.verify_segment(5,[[0.,0.,90.]])
+        with self.assertRaisesRegex(ValueError,'그리퍼 간섭'):
+            self.verify_segment(5,[[0.,0.,91.]])
+        with self.assertRaisesRegex(ValueError,'높이 부족'):
+            self.verify_segment(1,[[100.,30.,45.]])
+
     def test_order(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root)/'labels.json'
