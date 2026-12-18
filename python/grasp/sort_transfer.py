@@ -82,6 +82,11 @@ def recover_floor(camera, depth, config, *, stacked=False, repick=False):
     image[mask] = blocked
     _, ids, stats, _ = cv2.connectedComponentsWithStats(image)
     blocked &= (stats[ids[mask], cv2.CC_STAT_AREA] >= 6) | ((depth[mask] > 0) & (delta > .010))
+    if stacked and not repick:
+        # Apply after connected-component filtering so nearby invalid pixels
+        # cannot disappear just because an edge return was corrected.
+        from loading_floor import matching_edge
+        blocked &= ~matching_edge(config, mask, floor, delta, depth[mask] > 0)
     if repick:
         # A measured elevated return is retained at its actual XYZ. Its ray's
         # intersection with the floor is not a second obstacle during pickup.

@@ -242,7 +242,7 @@ class Project:
                 if not measured_support(self.in_zone(BOX),p,region,points,levels):
                     reject(p, '실측 지지면 부족')
                     continue
-            tried.append((xy,p['yaw']))
+            offered = False
             period = 60 if item['shape'].startswith('HEX') and not item['pose'] else 180
             angles = p['yaw']+np.arange(0,360,period)
             ideal = item['yaw']+np.degrees(np.arctan2(*xy[::-1])-np.arctan2(*item['center'][::-1]))
@@ -264,6 +264,9 @@ class Project:
                 if p['z'] and np.any(mask(points,hull,10) & (levels>p['z']+6)):
                     reject(goal, '이송 물체 외곽 간섭')
                     continue
+                if not offered:
+                    tried.append((xy,p['yaw']))
+                    offered = True
                 yield move,goal
 
     def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra, *, bypass=False):
