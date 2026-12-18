@@ -502,7 +502,8 @@ class Console(QMainWindow):
         self.ready = False
         self.project = True
         self.show_inventory(state)
-        self.start('supply', str(min(3,state['target']-state['count'])))
+        self.required = min(3,state['target']-state['count'])
+        self.start('supply', str(self.required))
 
     def countdown(self):
         import math
@@ -526,7 +527,7 @@ class Console(QMainWindow):
                 self.project = False
                 self.report('공급 확인 취소 · 정지')
                 return
-            self.start('scan')
+            self.start('scan', str(self.required))
         elif task == 'scan' and self.ready:
             self.tabs.setCurrentIndex(0)
             self.start('execute')

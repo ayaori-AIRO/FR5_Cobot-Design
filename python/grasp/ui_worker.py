@@ -307,6 +307,10 @@ def main(action, output, source):
     elif action == 'scan':
         from scanning import ReturnUnverified
         try:
+            if source:
+                control.expected_count = int(source)
+                if control.expected_count not in (1,2,3):
+                    raise ValueError('잘못된 공급 수량')
             folder = run_scan(control)
         except ReturnUnverified as exc:
             if rec.missing_views(exc.folder):

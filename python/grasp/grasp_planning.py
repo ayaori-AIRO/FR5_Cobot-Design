@@ -109,7 +109,34 @@ def hex_axes(image, k, distortion, pose, center_mm):
     return None
 
 
-def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None):
+def inferred_box_contact(local, pair, width):
+    """Infer only a sparse opposite wall. Never add points to the scene."""
+    if sum(c is None for c in pair) != 1:
+        return None
+    missing = pair.index(None)
+    sign = (-1, 1)[missing]
+    point, normal, noise = pair[1-missing]
+    if abs(normal[0]) < .95 or noise > 3:
+        return None
+    # A populated but inconsistent patch is not an occlusion.
+    strip = local[np.abs(local[:,1]) < SPAN/2]
+    if np.count_nonzero(sign*strip[:,0] > width/2-7) >= 15:
+        return None
+    wall = strip[-sign*strip[:,0] > width/2-7]
+    if len(wall) < 15:
+        return None
+    observed = np.median(wall[:,0])
+    if abs(observed+sign*width/2) > 4 or abs(point[0]-observed) > 5:
+        return None
+    x = observed+sign*width
+    # Project the observed contact onto the median wall to avoid a single
+    # noisy return biasing the centre. Keep inferred points out of the cloud.
+    pair[1-missing] = (np.r_[observed,point[1:]], normal, noise)
+    pair[missing] = (np.array([x,0.,0.]), np.array([sign,0.,0.]), noise)
+    return missing
+
+
+def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None, box_width=None):
     top = np.percentile(points[:, 2], 97)
     face = points[np.abs(points[:, 2]-top) < 5]
     if len(face) < 30:
@@ -134,7 +161,15 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None):
         basis = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
         local = (band-origin) @ basis
         lo, hi = np.percentile(local[:, 0], [1, 99])
+        if box_width is not None:
+            # With an entirely missing wall both percentiles can land on
+            # the same side. Never count that patch as two contacts.
+            lo, hi = min(lo,-box_width/2), max(hi,box_width/2)
         pair = [contact(local, -1, lo), contact(local, 1, hi)]
+        if box_width is not None:
+            missing = inferred_box_contact(local, pair, box_width)
+            if missing is None:
+                continue
         if any(item is None for item in pair):
             continue
         (a, na, ea), (b, nb, eb) = pair
@@ -163,7 +198,56 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None):
                         top_center_mm=[*center, top], tip_center_mm=[*target[:2], tip],
                         contacts_mm=([a, b] @ basis.T + origin).tolist(),
                         floor_gap_mm=float(floor_gap), neighbor_clearance_capped_mm=float(clearance))
+            if box_width is not None:
+                best.update(inferred_contact=missing, method='box_single_wall')
     return best
+
+
+def occluded_box_grasp(spec, points, others, plane):
+    """Require a confident catalogue match and a full rectangular top face."""
+    from packing import orientations, SIZES, rotation
+    if (not spec or spec.get('shape') not in SIZES or not spec['shape'].startswith('B')
+            or not (spec.get('separation',0) >= .7 and spec.get('error',np.inf) <= 11)):
+        return None
+    w,d,h = orientations(spec['shape'])[spec['pose']]
+    face = points[np.abs(points[:,2]-np.percentile(points[:,2],97)) < 5]
+    if len(face) < 120:
+        return None
+    center, sides, _ = cv2.minAreaRect(face[:,:2].astype('f'))
+    top = np.median(face[:,2])
+    if (np.linalg.norm(np.subtract(center,spec['center'])) > 5
+            or abs(top-np.dot(center,plane[:2])-plane[2]*1000-h) > 5
+            or max(abs(np.sort(sides)-[w,d])) > 5):
+        return None
+    uv = (face[:,:2]-center) @ rotation(spec['yaw']).T
+    if np.max(abs(np.ptp(uv,axis=0)-[w,d])) > 6:
+        return None
+    # Require observed roof points near all four catalogue corners.
+    for x in (-w/2,w/2):
+        for y in (-d/2,d/2):
+            if np.count_nonzero(np.linalg.norm(uv-[x,y],axis=1)<10) < 3:
+                return None
+    # Look for two measured patches along the same face before inferring one.
+    for axis,width,span in ((spec['yaw'],w,d),(spec['yaw']+90,d,w)):
+        if width > OPEN-8:
+            continue
+        tangent = rotation(axis)[1]
+        for depth in GRASP_DEPTHS_MM:
+            for shift in (1,-1,2,-2,3,-3,4,-4,5,-5):
+                if abs(shift)+SPAN/2+MIN_NEIGHBOR_MM > span/2:
+                    continue
+                g = candidate(points,others,plane,depth,[float(axis%180)],
+                              fixed_xy=np.asarray(center)+shift*tangent)
+                if g and abs(g['width_mm']-width) <= 5:
+                    return dict(g,method='box_measured_shift',shift_mm=shift)
+    for depth in GRASP_DEPTHS_MM:
+        for axis,width in ((spec['yaw'],w),(spec['yaw']+90,d)):
+            if width > OPEN-8:
+                continue
+            g = candidate(points,others,plane,depth,[float(axis%180)],box_width=width)
+            if g and abs(g['width_mm']-width) <= 5:
+                return g
+    return None
 
 
 def alternatives(saved, points, others, plane):
@@ -259,6 +343,12 @@ def plan(folder, clouds, config, *, extra=()):
                 grasp = candidate(points, others, plane, depth, axes)
                 if grasp:
                     break
+        if not grasp:
+            grasp = occluded_box_grasp(specs.get(i+1),points,others,plane)
+            if grasp and grasp['method']=='box_measured_shift':
+                print(f"물체 {i+1} | 측면을 따라 {grasp['shift_mm']:+} mm 이동해 양쪽 접촉점 확인")
+            elif grasp:
+                print(f'물체 {i+1} | 직육면체 윗면·한쪽 측면·규격으로 반대쪽 접촉점 추정')
         objects.append(dict(id=i+1, grasp=grasp, spec=specs.get(i+1)))
     objects.sort(key=lambda item: (item['grasp'] or {'score': -1})['score'], reverse=True)
     for item in objects:

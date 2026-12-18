@@ -64,7 +64,8 @@ def retry_read(motion, read, timeout):
         try:
             value = read()
         except ValueError as exc:
-            if not feedback_gap(exc):
+            waiting = str(exc) == "Waiting for /joint_states containing j1 through j6"
+            if not waiting and not feedback_gap(exc):
                 raise
             if time.monotonic() >= deadline:
                 raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {exc}") from exc
@@ -419,6 +420,36 @@ def verify_return(motion, front, realign):
         return
 
 
+def recheck_count(folder, config, motion, fixed, target, minimum_z):
+    """One stationary recapture only. Do not repeat a motion or mix moved objects."""
+    from reconstruction import CountMismatch, read_view, match, VIEWS
+    try:
+        read_view(folder, 'worktable', config)
+        return
+    except CountMismatch as exc:
+        print(f'{exc} | 정면 정지 상태에서 작업대 1회 재촬영', flush=True)
+    after = motion.node.get_clock().now().nanoseconds
+    colors = []
+    sample = capture_worktable(fixed, motion, after, target, config, minimum_z, colors=colors)
+    for ext in ('npz','ply'):
+        (folder/f'worktable.{ext}').rename(folder/f'worktable_initial.{ext}')
+    save_view(folder,'worktable',fixed,sample,fixed.transform,colors=colors)
+    try:
+        _, objects, *_ = read_view(folder,'worktable',config)
+    except CountMismatch as exc:
+        raise ValueError(f'{exc} | 재촬영 후에도 불일치. 다시 스캔하세요.') from exc
+    reference = np.array([o.center for o in objects])
+    hits = np.zeros(len(objects),int)
+    for name in VIEWS:
+        if name != 'worktable':
+            matched,_,_ = match(reference,read_view(folder,name,config)[1])
+            for i in matched:
+                hits[i] += 1
+    if np.any(hits < 2):
+        raise ValueError('작업대 재촬영과 손목 2시점 위치 일치 확인 실패. 다시 스캔하세요.')
+    print(f'작업대 재검사 완료 | {len(objects)}개',flush=True)
+
+
 def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes=None, ready=None):
     from label_retry import POSES, follow, visit, recheck_routes
     routes = routes or {}
@@ -459,6 +490,8 @@ def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes
             # The timeout may be before dispatch or after arrival. Never resend.
             raise ReturnUnverified(folder, exc) from exc
         if name == "return_front":
+            if 'expected_count' in config:
+                recheck_count(folder, config, motion, fixed, target, minimum_z)
             print(f"스캔 및 정면 복귀 완료. 전체 촬영 {time.monotonic()-started:.1f}초", flush=True)
             return folder
         after = motion.node.get_clock().now().nanoseconds
@@ -509,6 +542,8 @@ def run(node, feedback, *, slow=False, control=None):
         config = workspace.load(fixed)
         if not config:
             raise ValueError("먼저 main.py에서 작업 영역을 등록하세요.")
+        if getattr(control, 'expected_count', None) is not None:
+            config = dict(config, expected_count=control.expected_count)
         poses = viewpoints(front, np.array(config["vertices_m"]))
 
         def ready(initial):

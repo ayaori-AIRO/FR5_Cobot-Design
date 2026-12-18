@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import open3d as o3d
 from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 
 from segmentation import segment
@@ -56,42 +57,59 @@ def read_view(folder, name, config, *, obstacles=None):
     """Keep the same object ordering for reconstruction and downstream picks."""
     frame = _read_view(folder, name, config)
     points, objects = frame[:2]
-    if name != 'worktable' or len(objects) < 3:
+    if name != 'worktable':
         return frame
-    # Small size alone never removes an object. Use larger objects as anchors.
-    small = [i for i, obj in enumerate(objects) if len(obj.pixels[0]) <= 128]
-    anchors = [obj.center for i, obj in enumerate(objects) if i not in small]
-    if not small or len(anchors) < 2:
-        return frame
-    views = []
-    supported = set()
-    for other in VIEWS:
-        if other == name or not (folder/f'{other}.npz').is_file():
+    expected = config.get('expected_count')
+    if len(objects) > (expected or 3):
+        verify_excess(folder, config, points, objects, expected or 3, obstacles)
+    if expected is not None and len(objects) != expected:
+        raise CountMismatch(f'작업대 수량 불일치 | 공급 {expected}개, 교차 검증 후 {len(objects)}개')
+    return frame
+
+
+class CountMismatch(ValueError):
+    pass
+
+
+def verify_excess(folder, config, points, objects, expected, obstacles):
+    """Size sets inspection order only. A candidate cannot register its own views."""
+    wrist = []
+    for name in VIEWS:
+        if name == 'worktable' or not (folder/f'{name}.npz').is_file():
             continue
-        _, detections, _, depth, intrinsic, pose = _read_view(folder, other, config)
-        matched, shift, _ = match(np.asarray(anchors), detections)
-        if len(matched) < 2:
-            continue
-        pose[:3, 3] += shift
-        views.append((depth_evidence(depth)[1], intrinsic.intrinsic_matrix, pose))
-        for i in small:
-            if any(np.linalg.norm(obj.center+shift-objects[i].center) < .025 for obj in detections):
-                supported.add(i)
-    for i in reversed(small):
-        xyz = points[objects[i].pixels]
-        if i in supported:
-            continue
-        empty = empty_mask(xyz, views)
-        # A handful of residual samples cannot form a pick target. Preserve
-        # every unconfirmed point as an obstacle, independent of object IDs.
-        if empty.mean() >= .95:
+        _, detections, _, depth, intrinsic, pose = _read_view(folder,name,config)
+        wrist.append((detections,depth_evidence(depth)[1],intrinsic.intrinsic_matrix,pose))
+    if len(wrist) < 3:
+        return
+    removed = set()
+    for i in sorted(range(len(objects)),key=lambda j:len(objects[j].pixels[0])):
+        anchors = np.array([obj.center for j,obj in enumerate(objects) if j != i and j not in removed])
+        if len(anchors) < expected:
+            break
+        views = []
+        for detections,nearest,k,pose in wrist:
+            matched,shift,_ = match(anchors,detections)
+            if any(np.linalg.norm(obj.center+shift-objects[i].center)<.025 for obj in detections):
+                break
+            # match() uses zero shift when only one anchor is available.
+            if len(matched) >= min(2,expected):
+                aligned = pose.copy()
+                aligned[:3,3] += shift
+                views.append((nearest,k,aligned))
+        else:
+            if len(views) < 3:
+                continue
+            xyz = points[objects[i].pixels]
+            empty = empty_mask(xyz,views)
+            if empty.mean() < .95:
+                continue
             remaining = xyz[~empty]
             if obstacles is not None:
                 obstacles.extend(remaining.tolist())
             print(f'작업대 분리 영역 {len(xyz)}점 | 3시점 빈 공간 {empty.sum()}점 제외, '
                   f'미확인 {len(remaining)}점 충돌 검사 유지')
-            objects.pop(i)
-    return frame
+            removed.add(i)
+    objects[:] = [obj for i,obj in enumerate(objects) if i not in removed]
 
 
 def _read_view(folder, name, config):
@@ -133,6 +151,39 @@ def match(reference, objects):
     errors = [[round(float(before*1000), 2), round(float(after*1000), 2)]
               for before, after in zip(np.linalg.norm(offsets, axis=1), residuals)]
     return matched, shift, errors
+
+
+def recover_right(reference, objects, points, frames):
+    """Recover a shared translation only with three independent object matches."""
+    if len(reference) != 3 or len(objects) != 3:
+        return None
+    centers = np.array([obj.center for obj in objects])
+    costs = cdist(reference, centers)
+    rows, cols = linear_sum_assignment(costs)
+    offsets = reference[rows] - centers[cols]
+    shift = np.median(offsets, axis=0)
+    if not (.015 < np.linalg.norm(shift) <= .035 and abs(shift[2]) <= .008):
+        return None
+    corrected = cdist(reference, centers+shift)
+    if (np.any(costs[rows,cols] > .040) or np.any(corrected[rows,cols] > .012)
+            or np.any((corrected < .025).sum(axis=1) != 1)):
+        return None
+    errors = []
+    for i,j in zip(rows,cols):
+        # Use other registered surfaces, never this camera's own points.
+        sources = [xyz[matched[i].pixels] for name,(xyz,matched,*_) in frames.items()
+                   if name != 'right' and i in matched]
+        sample = points[objects[j].pixels]
+        if len(sources) < 2 or len(sample) < 180:
+            return None
+        tree = cKDTree(np.vstack(sources))
+        sample = sample[::max(1,len(sample)//1000)]
+        before = np.median(tree.query(sample)[0])
+        after = np.median(tree.query(sample+shift)[0])
+        if not (after <= .006 and after < before):
+            return None
+        errors.append([round(float(costs[i,j]*1000),2),round(float(corrected[i,j]*1000),2)])
+    return {int(i):objects[j] for i,j in zip(rows,cols)}, shift, errors
 
 
 def integrate(volume, rgb, depth, pixels, intrinsic, pose):
@@ -199,7 +250,8 @@ def reconstruct(folder, *, on_planning=None):
     frames = {}
     evidence = {}
     report["obstacles_m"] = []
-    for name in VIEWS:
+    # Process the right camera last so its fallback can check all other views.
+    for name in sorted(VIEWS, key=lambda n: n == 'right'):
         if name in missing:
             continue
         points, objects, rgb, depth, intrinsic, pose = read_view(folder, name, config, obstacles=report["obstacles_m"])
@@ -215,6 +267,11 @@ def reconstruct(folder, *, on_planning=None):
                 color_type=integration.TSDFVolumeColorType.RGB8,
                 depth_sampling_stride=1) for _ in objects]
         matched, shift, errors = match(reference, objects)
+        if name == 'right' and not matched:
+            recovered = recover_right(reference, objects, points, frames)
+            if recovered is not None:
+                matched, shift, errors = recovered
+                print(f'우측 공통 보정 검증 통과 | 중심 오차 전후(mm) {errors}')
         pose[:3, 3] += shift
         evidence[name] = depth_evidence(depth)
         frames[name] = (points+shift, matched, rgb, depth, intrinsic, pose, errors, shift)

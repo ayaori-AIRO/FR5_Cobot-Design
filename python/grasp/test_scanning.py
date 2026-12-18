@@ -355,3 +355,107 @@ class ReturnFeedbackTest(unittest.TestCase):
             scanning.scan(motion, None, None, {'return_front': (np.zeros(6), 'path')}, {}, .4)
         motion.execute_checked.assert_called_once_with('path')
         motion.measured.assert_called_once_with(timeout=8.)
+
+
+class BatchCountTest(unittest.TestCase):
+    def check_views(self, expected, views, supported=False, residual=0):
+        from types import SimpleNamespace
+        def obj(index, size):
+            return SimpleNamespace(center=np.array([index*.1,0.,.5]),
+                                   pixels=(np.arange(size),np.zeros(size,int)))
+        real = [obj(i,200) for i in range(expected)]
+        extra = obj(4,135)
+        points = np.zeros((200,1,3))
+        points[:,:,2] = .5
+        work = (points,[extra,*real])
+        wrist = (None,real+([extra] if supported else []),None,np.ones((20,20)),
+                 SimpleNamespace(intrinsic_matrix=np.eye(3)),np.eye(4))
+        obstacles = []
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ('front','right','left','top')[:views]:
+                (folder/f'{name}.npz').touch()
+            with patch.object(reconstruction,'_read_view',side_effect=[work]+[wrist]*views), \
+                 patch.object(reconstruction,'empty_mask',return_value=np.arange(135)>=residual):
+                _,objects = reconstruction.read_view(folder,'worktable',dict(expected_count=expected),
+                                                     obstacles=obstacles)
+        self.assertEqual(objects,real)
+        self.assertEqual(len(obstacles),residual)
+
+    def test_three_and_final_one(self):
+        for expected in (3,1):
+            self.check_views(expected,3,residual=2)
+
+    def test_unverified_excess_stops(self):
+        for views,supported,residual in [(2,False,0),(3,True,0),(3,False,15)]:
+            with self.assertRaises(reconstruction.CountMismatch):
+                self.check_views(3,views,supported,residual)
+
+    def test_recheck_only_once_without_moving(self):
+        from types import SimpleNamespace
+        obj = SimpleNamespace(center=np.array([.6,0.,.05]))
+        frame = (None,[obj])
+        for success in (True,False):
+            mismatch = reconstruction.CountMismatch('수량 불일치')
+            motion = Mock()
+            with TemporaryDirectory() as tmp, patch.object(scanning,'capture_worktable') as capture, \
+                 patch.object(scanning,'save_view'), patch.object(reconstruction,'read_view',
+                         side_effect=[mismatch]+([frame]*5 if success else [mismatch])):
+                folder = Path(tmp)
+                for ext in ('npz','ply'):
+                    (folder/f'worktable.{ext}').touch()
+                args = (folder,dict(expected_count=1),motion,Mock(),np.zeros(6),.4)
+                if success:
+                    scanning.recheck_count(*args)
+                else:
+                    with self.assertRaisesRegex(ValueError,'재촬영 후에도'):
+                        scanning.recheck_count(*args)
+                capture.assert_called_once()
+                motion.execute_checked.assert_not_called()
+
+
+class RightViewRegistrationTest(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        self.reference = np.array([[.67,y,.06] for y in (-.16,0.,.16)])
+        self.delta = np.array([.015,-.026,0.])
+        self.objects = [SimpleNamespace(center=c-self.delta,pixels=slice(i*200,(i+1)*200))
+                        for i,c in enumerate(self.reference)]
+        surface = np.repeat(self.reference,200,axis=0)
+        self.points = surface-self.delta
+        self.frames = {key:(surface,dict(enumerate(self.objects))) for key in ('front','top')}
+
+    def recover(self):
+        return reconstruction.recover_right(self.reference,self.objects,self.points,self.frames)
+
+    def test_common_offset_and_reordered_objects(self):
+        self.objects.reverse()
+        self.assertFalse(reconstruction.match(self.reference,self.objects)[0])
+        matched,shift,errors = self.recover()
+        np.testing.assert_allclose(shift,self.delta)
+        self.assertIs(matched[0],self.objects[-1])
+        self.assertTrue(all(after==0 for _,after in errors))
+
+    def test_bad_surface_or_insufficient_views(self):
+        self.points[:200,2] += .02
+        self.assertIsNone(self.recover())
+        self.points[:200,2] -= .02
+        self.frames.pop('top')
+        self.assertIsNone(self.recover())
+
+    def test_individual_motion_and_large_shared_error(self):
+        self.objects[0].center[0] += .014
+        self.assertIsNone(self.recover())
+        self.objects[0].center[0] -= .014
+        self.reference[:,0] += .03
+        self.assertIsNone(self.recover())
+        self.objects.pop()
+        self.assertIsNone(self.recover())
+
+    def test_joint_startup_wait_does_not_retry_mismatch(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        read = Mock(side_effect=[ValueError('Waiting for /joint_states containing j1 through j6'),42])
+        self.assertEqual(scanning.retry_read(motion,read,1),42)
+        with self.assertRaisesRegex(ValueError,'mismatch'):
+            scanning.retry_read(motion,Mock(side_effect=ValueError('j1 mismatch')),1)

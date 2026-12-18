@@ -234,6 +234,44 @@ def fit_scan(points, plane, frame, index):
             if slope(-1) and slope(1):
                 return dict(shape=key,pose=1,yaw=float(yaw),center=(center@R).tolist(),
                             height=result['height'],method='top_and_shoulders')
+    # Side views may widen a merged box. Require the independent overhead
+    # fit to pass the normal catalogue checks for the same face and size.
+    if (result['shape']=='unknown' and result.get('candidate','').startswith('B')
+            and result['separation'] >= .7 and len(surface) >= .6*len(view)):
+        top = fit(view,plane)
+        # The overhead segmentation can include side walls. For two
+        # unambiguous but oversized envelopes, independently check the flat face.
+        method = 'box_top_confirmed'
+        if (top['shape']=='unknown' and top.get('candidate')==result['candidate']
+                and top['pose']==result['pose'] and top['separation']>=.7
+                and max(top['error'],result['error'])<=13
+                and np.linalg.norm(np.subtract(top['center'],result['center']))<=5
+                and abs((top['yaw']-result['yaw']+90)%180-90)<=6):
+            face = np.float32(surface)
+            center,(a,b),angle = cv2.minAreaRect(face)
+            if a>b:
+                a,b,angle = b,a,angle+90
+            sizes = [(key,i) for key in SIZES if key.startswith('B')
+                     for i,dims in enumerate(orientations(key))
+                     if np.max(abs(np.subtract([a,b,roof],dims)))<=4]
+            if (sizes==[(result['candidate'],result['pose'])]
+                    and area(cv2.convexHull(face))>=.90*a*b):
+                top = dict(top,shape=result['candidate'],center=center,yaw=angle%180,
+                           error=round(float(np.linalg.norm(np.subtract(
+                               [a,b,roof],orientations(result['candidate'])[result['pose']]))),2),
+                           face_mm=[round(a,2),round(b,2)])
+                method = 'box_flat_face'
+        if top['shape']==result['candidate'] and top['pose']==result['pose']:
+            w,d,h = orientations(top['shape'])[top['pose']]
+            uv = (surface-result['center']) @ rotation(top['yaw']).T
+            span = np.ptp(np.percentile(uv,[1,99],axis=0),axis=0)
+            if (abs(result['height']-h)<=5 and np.max(abs(span-[w,d]))<=6
+                    and np.linalg.norm(np.subtract(top['center'],result['center']))<=5
+                    and abs((top['yaw']-result['yaw']+90)%180-90)<=6
+                    and all(np.count_nonzero(np.linalg.norm(uv-[x,y],axis=1)<12)>=3
+                            for x in (-w/2,w/2) for y in (-d/2,d/2))):
+                return dict(top,center=result['center'],height=result['height'],
+                            method=method,merged_error=result['error'])
     return result
 
 

@@ -131,6 +131,10 @@ def check_scene(clouds, current, completed=(), pending=(), *, filter_surface=Fal
 
 
 def verify_live(camera, node, config, clouds, completed=(), pending=()):
+    # The batch size belongs to the scan, not the camera calibration.
+    config = dict(config)
+    config.pop('expected_count', None)
+
     def observe(depth):
         points, objects = segment(camera, depth, config)
         return [points[obj.pixels] for obj in objects]

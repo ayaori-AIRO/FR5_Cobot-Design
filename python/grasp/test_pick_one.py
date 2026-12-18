@@ -7,6 +7,49 @@ import numpy as np
 from pick_one import check_scene, perform
 
 
+class OccludedBoxTest(unittest.TestCase):
+    def setUp(self):
+        self.spec = dict(shape='B6', pose=1, yaw=0, center=[0,0], error=2., separation=3.)
+        x,y = np.mgrid[-30:31:2,-55:56:2].reshape(2,-1)
+        self.roof = np.column_stack((x,y,np.full_like(x,60)))
+        y,z = np.mgrid[-55:56:2,5:60:2].reshape(2,-1)
+        self.wall = np.column_stack((np.full_like(y,30),y,z))
+        self.points = np.vstack((self.roof,self.wall)).astype(float)
+
+    def grasp(self, points, obstacles=(), **values):
+        from grasp_planning import occluded_box_grasp
+        return occluded_box_grasp(dict(self.spec,**values), points,
+                                  np.asarray(obstacles).reshape(-1,3), np.zeros(3))
+
+    def test_single_wall_either_side(self):
+        for sign in (-1,1):
+            g = self.grasp(self.points*[sign,1,1])
+            self.assertEqual(g['inferred_contact'], int(sign<0))
+            self.assertEqual(g['width_mm'],60)
+            np.testing.assert_allclose(g['tip_center_mm'],[0,0,30],atol=.01)
+
+    def test_no_inference_when_evidence_is_insufficient(self):
+        self.assertIsNone(self.grasp(self.roof.astype(float)))
+        self.assertIsNone(self.grasp(self.points, separation=.35))
+        self.assertIsNone(self.grasp(self.points, shape='unknown'))
+        self.assertIsNone(self.grasp(self.points, shape='C2'))
+        self.assertIsNone(self.grasp(self.points[self.points[:,1]<30]))
+        both = np.vstack((self.points,self.wall*[-1,1,1]))
+        self.assertNotIn('inferred_contact',self.grasp(both))
+
+    def test_offset_uses_two_measured_walls_before_inference(self):
+        wall = self.wall[self.wall[:,1]>=3]*[-1,1,1]
+        g = self.grasp(np.vstack((self.points,wall)))
+        self.assertEqual(g['method'],'box_measured_shift')
+        self.assertNotIn('inferred_contact',g)
+        self.assertLessEqual(abs(g['shift_mm']),5)
+
+    def test_inference_keeps_clearance_checks(self):
+        self.assertIsNone(self.grasp(self.points, [[50,0,55]]))
+        self.assertIsNone(self.grasp(self.points, [[40,0,58]]))
+        self.assertIsNone(self.grasp(np.vstack((self.points,[47,0,48]))))
+
+
 class FKQueryTest(unittest.TestCase):
     def test_timeout_then_success(self):
         from pick_one import fk_pose
@@ -343,7 +386,7 @@ class SurfaceRecheckTest(unittest.TestCase):
         camera.stamp_ns = 100
         camera.read.side_effect = read
         with patch('pick_one.workspace.load', return_value={}), patch('pick_one.segment', side_effect=frames):
-            verify_live(camera, node, {}, [cloud])
+            verify_live(camera, node, {'expected_count':1}, [cloud])
         return camera.read.call_count
 
     def test_surface_spike_resets_consecutive_count(self):

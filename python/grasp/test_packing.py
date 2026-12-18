@@ -258,3 +258,34 @@ class GeometryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             observe_item(item,pts+[0,0,-40],np.zeros(3))
 
+
+
+class OverheadBoxTest(unittest.TestCase):
+    def test_top_confirms_only_matching_size_and_pose(self):
+        from types import SimpleNamespace
+        from packing import fit_scan
+        x,y = np.mgrid[-30:31:2,-55:56:2].reshape(2,-1)
+        points = np.column_stack((x,y,np.full_like(x,60))).astype(float)
+        frame = (points/1000,{0:SimpleNamespace(pixels=slice(None))},None,None,None,None)
+        merged = dict(shape='unknown',candidate='B6',pose=1,yaw=0,center=[0.,0.],
+                      height=62.,separation=10.,error=11.5)
+        for key,pose,expected in [('B6',1,'B6'),('B6',0,'unknown'),('B3',1,'unknown')]:
+            with patch('packing.fit',side_effect=[merged,dict(merged,shape=key,pose=pose)]):
+                self.assertEqual(fit_scan(points,np.zeros(3),frame,0)['shape'],expected)
+
+    def test_flat_face_confirms_widened_box_only_with_matching_evidence(self):
+        from packing import fit_scan
+        x,y = np.mgrid[-30:31:2,-55:56:2].reshape(2,-1)
+        points = np.column_stack((x,y,np.full_like(x,60))).astype(float)
+        merged = dict(shape='unknown',candidate='B6',pose=1,yaw=0,center=[0.,0.],
+                      height=62.,separation=88.,error=11.49)
+        def check(face, **changes):
+            with patch('packing.fit',side_effect=[merged,dict(merged,**changes)]):
+                return fit_scan(points,np.zeros(3),TopViewTest.frame(face,None),0)
+        result = check(points,error=12.04)
+        self.assertEqual((result['shape'],result['method']),('B6','box_flat_face'))
+        for changes in (dict(candidate='B3'),dict(pose=0),dict(separation=.3),
+                        dict(yaw=15),dict(center=[9.,0.]),dict(error=15)):
+            self.assertEqual(check(points,**changes)['shape'],'unknown')
+        for face in (points[x<20],points[(x<20)|(y<40)],points*[1,1.2,1]):
+            self.assertEqual(check(face)['shape'],'unknown')
