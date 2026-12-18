@@ -438,7 +438,12 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
 
         planner = None
         completed = []
-        for seq, i in enumerate(order):
+        from project_run import DeferNormal
+        queue = list(order)
+        deferred = set()
+        while queue:
+            i = queue.pop(0)
+            seq = order.index(i)
             legs, width, sign = plans[i]
             entry, return_front = entries[i]
             print(f'물체 {i} 시작 ({len(completed)+1}/{len(order)})', flush=True)
@@ -504,8 +509,8 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                 require(not motion.stop.is_set(), '중단 요청')
                 expected = sorter.entry[0] if sorter.entry is not None else start
                 require(np.max(abs(motion.measured()-expected)) < .01, '분류 시작 관절 자세 불일치')
-                sorter.next_pick = (end_state(plans[order[seq+1]][0][:1])
-                                    if seq+1 < len(order) else None)
+                sorter.next_pick = (end_state(plans[queue[0]][0][:1])
+                                    if queue else None)
                 validate_scene()
                 args = (i, planner, send, plane, models[i], scene_for(i), displays[seq], legs, inspections.get(i, []))
                 if project is None:
@@ -513,6 +518,19 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                 else:
                     try:
                         transfer = project.prepare(sorter, *args, width)
+                    except DeferNormal as exc:
+                        if i in deferred or motion.stop.is_set():
+                            raise
+                        if sorter.entry is not None:
+                            from sort_transfer import verify_empty
+                            verify_empty(legs[5][3], project.solids())
+                            sorter.before_survey(legs, displays[seq], send)
+                        deferred.add(i)
+                        queue.append(i)
+                        if pending:
+                            pending.append(pending.pop(0))
+                        print(f'물체 {i} | {exc} | 같은 회차 나머지 처리 후 재탐색', flush=True)
+                        continue
                     except ValueError as exc:
                         if not str(exc).startswith('버퍼 배치 불가'):
                             raise

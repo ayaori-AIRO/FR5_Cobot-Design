@@ -1,4 +1,5 @@
 """Shared checked front return for the scan and UI."""
+import json
 import time
 from functools import lru_cache
 
@@ -7,7 +8,7 @@ import numpy as np
 
 @lru_cache(maxsize=1)
 def open_mesh():
-    """AG95 triangle surfaces in flange-local millimetres, at full opening."""
+    """AG95 and camera surfaces in flange-local millimetres, at full opening."""
     from grasp_inspection import LINKS, model
     from tilt_geometry import parts
     import open3d as o3d
@@ -16,36 +17,97 @@ def open_mesh():
     geometry = parts(0, source=lambda name: np.asarray(model(name)[0].vertices))
     for name, points in zip(LINKS, geometry, strict=True):
         scene.add_triangles(np.float32(points), np.uint32(model(name)[0].triangles))
+    from loading_collision import wrist_camera
+    from scipy.spatial import ConvexHull
+    camera = wrist_camera()
+    scene.add_triangles(np.float32(camera), np.uint32(ConvexHull(camera).simplices))
     return scene
 
 
-def external_points(points, pose):
-    """Only remove a separated upper layer supported by the open tool mesh."""
-    from tilt_geometry import parts
+@lru_cache(maxsize=4)
+def arm_mesh(name):
+    import open3d as o3d
+    from tilt_geometry import DESCRIPTION
+
+    mesh = o3d.io.read_triangle_mesh(str(DESCRIPTION/'meshes/fairino5_v6'/f'{name}_link.STL'))
+    if not mesh.has_triangles():
+        raise ValueError(f'정면 복귀 로봇 모델 누락 | {name}')
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(np.float32(mesh.vertices)*1000, np.uint32(mesh.triangles))
+    return scene
+
+
+def robot_surfaces(joints):
+    from tilt_rviz import link_poses, flange
+    poses = list(link_poses(joints))
+    for name, pose in zip(('forearm', 'wrist1', 'wrist2', 'wrist3'), poses[2:], strict=True):
+        yield pose, arm_mesh(name)
+    yield flange(joints), open_mesh()
+
+
+def robot_range(origin, directions, surfaces):
+    """First visible robot surface along each worktable ray, in base-frame mm."""
+    result = np.full(len(directions), np.inf)
+    rays = np.empty((len(directions), 6), np.float32)
+    for pose, scene in surfaces:
+        rays[:, :3] = (origin - pose[:3, 3]*1000) @ pose[:3, :3]
+        rays[:, 3:] = directions @ pose[:3, :3]
+        hit = scene.cast_rays(rays)['t_hit'].numpy()
+        np.minimum(result, hit, out=result)
+    return result
+
+
+def external_points(points, origin, surfaces):
+    """Separate visible self returns even when a block shares their XY component."""
     if len(points) < 100:
         return points
-    bottom = pose[2, 3]*1000 + min(np.min(p @ pose[2, :3]) for p in parts(0))
-    upper = points[:, 2] >= bottom-10
-    below = points[~upper]
-    if upper.sum() < 100 or not len(below) or bottom-below[:, 2].max() < 45:
+    delta = points-origin
+    distance = np.linalg.norm(delta, axis=1)
+    predicted = robot_range(origin, delta/distance[:, None], surfaces)
+    error = np.abs(predicted-distance)
+    matched = error <= 6
+    if matched.sum() < 100 or np.median(error[matched]) > 3:
         return points
-    local = (points[upper]-pose[:3, 3]*1000) @ pose[:3, :3]
-    distances = open_mesh().compute_distance(np.float32(local)).numpy()
-    # Never discard an isolated nearby point or a layer with unexplained geometry.
-    if not (np.max(distances) <= 10 and np.percentile(distances, 95) <= 6
-            and np.median(distances) <= 3):
+    from scipy.spatial import cKDTree
+    hits = points[matched]
+    # Isolated coincidences are not sufficient evidence of robot geometry.
+    matched[matched] = cKDTree(hits).query(hits, k=[5])[0][:, 0] <= 10
+    if matched.sum() < 100:
         return points
-    print(f'정면 복귀 | 열린 AG95 표면 일치 {len(local)}점, 외부 관측 {len(below)}점', flush=True)
-    return below
+    print(f'정면 복귀 | 로봇 표면 일치 {matched.sum()}점, 외부 관측 {(~matched).sum()}점', flush=True)
+    return points[~matched]
 
 
-def check_open_path(q, minimum_z, *, plane=None, obstacles=None, motion=None, fk=None):
+def recorded_solids():
+    from loading_collision import Solid
+    from packing import ROOT
+
+    path = ROOT/'result/packing.json'
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text())
+    return [Solid(row, np.asarray(data['areas'][row['zone']]['plane'])) for row in data['rows']]
+
+
+def local_height_limits(groups):
+    """Base-frame mm. Keep the full object footprint even when only its rim is visible."""
+    return [(g[:, :2].min(0)-10, g[:, :2].max(0)+10, np.percentile(g[:, 2], 99)+45)
+            for g in groups if len(g)]
+
+
+def check_open_path(q, minimum_z, *, plane=None, obstacles=None, motion=None, fk=None,
+                    limits=(), solids=()):
     """Check the open AG95 envelope along each segment, including both ends."""
     from pick_one import fk_pose, pose_check, require
     from tilt_geometry import clearance, parts
     from tilt_rviz import flange
 
+    import loading_collision as collision
+
     pieces = list(parts(0))
+    model = collision.tool_model(pieces)
+    tree = collision.camera_tree(obstacles) if obstacles is not None else None
+    previous = None
     vertices = np.vstack(pieces)
     # Remove only the nominal 220 mm vertical reach from the flange budget.
     # The actual downward extent comes from the rotated open gripper mesh.
@@ -54,6 +116,16 @@ def check_open_path(q, minimum_z, *, plane=None, obstacles=None, motion=None, fk
     lowest = np.inf
     floor_gap = obstacle_gap = np.inf
     last_fk = None
+    def check_local(pose):
+        if not limits:
+            return
+        tool = vertices @ pose[:3, :3].T + pose[:3, 3]*1000
+        lo, hi = tool.min(0), tool.max(0)
+        for left, right, required in limits:
+            if np.all(hi[:2] >= left) and np.all(lo[:2] <= right):
+                require(lo[2] >= required,
+                        f'정면 복귀 경로 위 물체 | 그리퍼 Z {lo[2]:.1f} mm, 필요 {required:.1f} mm')
+
     for i, end in enumerate(q):
         start = q[i-1] if i else end
         steps = max(1, int(np.ceil(np.max(abs(end-start))/.01)))
@@ -64,12 +136,16 @@ def check_open_path(q, minimum_z, *, plane=None, obstacles=None, motion=None, fk
                 if last_fk is None or i == len(q)-1 or np.max(abs(last_fk-joints)) >= .04:
                     measured = fk_pose(motion, fk, joints)
                     pose_check(measured, pose)
+                    check_local(measured)
                     last_fk = joints
                     lowest = min(lowest, measured[2, 3]*1000 + np.min(vertices @ measured[2, :3]))
             bottom = pose[2, 3]*1000 + np.min(vertices @ pose[2, :3])
             lowest = min(lowest, bottom)
             require(np.isfinite(bottom) and lowest >= required_mm,
                     f'그리퍼 높이 부족 | 최저점 Z {lowest:.1f} mm, 필요 {required_mm:.1f} mm')
+            collision.check_pose('정면 복귀', pose, solids, model, tree=tree, previous=previous)
+            check_local(pose)
+            previous = pose
             if plane is not None:
                 floor, gap = clearance(pose, plane, obstacles, pieces)
                 require(floor >= 10 and gap >= 10,
@@ -105,6 +181,8 @@ def plan_home(m, camera, pub, config, start, target, *, fine=False, scan_speed=F
         require(all(np.linalg.norm(flange(row)[:3, 3]-flange(start)[:3, 3]) <= .008
                     for row in q), '정면 미세 조정 이동 범위 초과')
 
+    surfaces = tuple(robot_surfaces(start))
+
     def verify():
         frames = []
         clock = m.node.get_clock()
@@ -122,12 +200,31 @@ def plan_home(m, camera, pub, config, start, target, *, fine=False, scan_speed=F
         depth = sc.median_depth(frames)
         require(np.count_nonzero(depth) >= depth.size*.1, '작업대 유효 깊이 부족')
         pts, objs = segment(camera, depth, config)
-        groups = [external_points(pts[o.pixels]*1000, flange(start)) for o in objs]
+        groups = [external_points(pts[o.pixels]*1000, camera.origin*1000, surfaces) for o in objs]
+        for i, group in enumerate(groups):
+            if len(group):
+                print(f'정면 복귀 | 관측 {i+1} | {len(group)}점, 상단 Z '
+                      f'{np.percentile(group[:, 2], 99):.1f} mm', flush=True)
         obs = np.vstack([np.empty((0, 3)), *groups])
-        highest = max((np.percentile(group[:, 2], 99) for group in groups), default=0.)
-        minimum = max(.32, highest/1000+.26)+.005
-        lowest, floor, gap = check_open_path(q, minimum, plane=np.array(config['plane']),
-                                             obstacles=obs, motion=m, fk=fk)
+        # Keep the original 105 mm minimum tip Z. Apply the additional
+        # 45 mm overflight requirement only above nearby worktable objects.
+        try:
+            lowest, floor, gap = check_open_path(
+                q, .325, plane=np.array(config['plane']), obstacles=obs, motion=m, fk=fk,
+                limits=local_height_limits(groups), solids=recorded_solids())
+        except ValueError as exc:
+            from packing import ROOT
+            path = ROOT/'result/last_home_blocked.npz'
+            try:
+                path.parent.mkdir(exist_ok=True)
+                np.savez_compressed(path, depth_m=depth, start_rad=start, path_rad=q,
+                                    stamp_ns=stamp, origin_m=camera.origin, rays=camera.rays,
+                                    plane=config['plane'], vertices_m=config['vertices_m'],
+                                    obstacles_mm=obs, reason=str(exc))
+                print(f'정면 복귀 중단 자료 저장 | {path}', flush=True)
+            except OSError as err:
+                print(f'정면 복귀 자료 저장 실패 | {err}', flush=True)
+            raise
         print(f'정면 경로 | 그리퍼 최저점 Z {lowest:.1f} mm, 바닥 여유 {floor:.1f} mm, '
               f'주변 여유 {gap:.1f} mm (최대 표시 100 mm)', flush=True)
 

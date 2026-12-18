@@ -254,6 +254,10 @@ class Console(QMainWindow):
         self.stop.setObjectName('stop')
         self.stop.clicked.connect(self.cancel)
         self.stop.setToolTip('소프트웨어 중단 요청입니다. 비상정지 기능이 아닙니다.')
+        self.clearance = QPushButton('작업자 이탈 확인 · 계속')
+        self.clearance.clicked.connect(self.resume_supply)
+        self.clearance.hide()
+        side.addWidget(self.clearance)
         side.addWidget(self.stop)
         self.review = QPushButton('최근 스캔 열람')
         self.review.clicked.connect(lambda: self.start('review'))
@@ -472,6 +476,10 @@ class Console(QMainWindow):
         mode = '시뮬레이션' if sim else '실물'
         self.totals.setText(f"{mode}    공급 {data.get('count',0)}/{data.get('target',self.target.value())}    "
                             f"적재 {len(packed)}    버퍼 {len(held)} (라벨 미확인 {unresolved})    미배치 {len(data.get('pending',[]))}")
+        if not sim:
+            counts = [f"{name} {sum(r['code'].startswith(k) for r in packed+held)}/{target}"
+                      for k,name,target in [('N','일반',12),('H','중량',5),('F','취급주의',5)]]
+            self.totals.setText(self.totals.text()+'    '+' · '.join(counts))
         self.inventory.setPlainText('\n'.join(
             [f"{p['zone']}  #{p['id']}  {p['shape']}  {p['code']}  {p['top']:.0f} mm" for p in packed+held]
             + [f"보류  #{p['id']}  {p['shape']}  {p['code']}" for p in data.get('pending',[])]))
@@ -504,17 +512,16 @@ class Console(QMainWindow):
             self.target.setValue(state['target'])
         else:
             state = dict(count=0,target=self.target.value(),rows=[])
-        if QMessageBox.warning(self, 'START · 실물 자동 운전',
-                '정면 자세와 그리퍼 개방, 적재함 및 버퍼 상태를 확인하세요.\n'
-                '스캔부터 파지·회전·이송까지 개별 확인 없이 움직입니다.\n'
-                '작업자 이탈, 전체 경로와 비상정지 조작 가능 여부를 확인했습니까?',
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
         self.ready = False
         self.project = True
         self.show_inventory(state)
         self.required = min(3,state['target']-state['count'])
         self.start('supply', str(self.required))
+
+    def resume_supply(self):
+        if self.project and not self.task and not self.clearance.isHidden():
+            self.clearance.hide()
+            self.start('scan', str(self.required))
 
     def countdown(self):
         import math
@@ -533,12 +540,8 @@ class Console(QMainWindow):
             self.project = False
             return
         if task == 'supply':
-            if QMessageBox.question(self, '공급 완료 확인', '공급 수량 확인 완료. 작업자가 이동 범위를 벗어났고 자동 운전을 재개해도 됩니까?',
-                                    QMessageBox.Yes | QMessageBox.No,QMessageBox.No) != QMessageBox.Yes:
-                self.project = False
-                self.report('공급 확인 취소 · 정지')
-                return
-            self.start('scan', str(self.required))
+            self.report('자동 운전 대기 · 정면 자세, 그리퍼 개방, 적재함·버퍼, 경로, 작업자 이탈 및 비상정지 확인 후 계속')
+            self.clearance.show()
         elif task == 'scan' and self.ready:
             self.tabs.setCurrentIndex(0)
             self.start('execute')
@@ -718,6 +721,10 @@ class Console(QMainWindow):
                              self.task == 'execute' and self.motion_detail.startswith('분류 이송 |')):
             self.proc.write((token+'\n').encode())
             return
+        if self.project:
+            self.cancel()
+            self.report('자동 운전 중 예상하지 못한 동작 요청 · 중단')
+            return
         if self.task == 'execute' and self.motion_detail.startswith('분류 이송'):
             details = self.motion_detail.split('|')[1].strip()
             details += '\n남아 있는 물체의 위치와 목적지의 빈 공간을 확인하세요. 작업대 배치 재검사는 꺼져 있습니다.'
@@ -747,6 +754,7 @@ class Console(QMainWindow):
                 self.cancel()
 
     def cancel(self):
+        self.clearance.hide()
         self.cancelled = True
         self.stop.setEnabled(False)
         self.supply_timer.stop()

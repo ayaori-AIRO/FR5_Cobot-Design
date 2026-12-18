@@ -57,9 +57,38 @@ class EdgeReferenceTest(unittest.TestCase):
         job.rows = []
         job.preferred = {}
         item = dict(id=9,shape='BOX',size_mm=[20,20,20],pose=0,yaw=0,center=[0,0],code='H1')
-        plans = [dict(item,center=[x,10],z=0,score=1) for x in (12,14)]
+        plans = [dict(item,center=[x,10],z=0,top=20,score=1) for x in (12,14)]
         scene = Area(self.cfg,np.array([[1.,10.,0.]]))
         payload = np.array([[x,y,20] for x in (-12,12) for y in (-10,10)],float)
         with patch('project_run.choices',return_value=plans):
             _, goal = next(job.candidates(item,BOX,scene,scene.plane,payload,lambda *args:None))
         self.assertEqual(goal['center'],[14,10])
+
+    def test_registered_holes_require_local_floor_and_exact_dropout(self):
+        depth = self.depth.copy()
+        depth[:3,10:20] = 0
+        empty = np.stack([depth]*5)
+        empty[0,:3,15:20] = .95
+        edge.REFERENCE.write_text(json.dumps(edge.build_reference(
+            self.cfg, self.cam.rays, self.cam.origin, empty)))
+        def count(d):
+            pts = recover_floor(self.cam,d,self.cfg,stacked=True)
+            return np.count_nonzero((pts[:,0]>=19)&(pts[:,0]<39)&(pts[:,1]<5))
+        self.assertEqual(count(depth),15)
+        blocked = depth.copy()
+        blocked[3:14] = 0
+        self.assertEqual(count(blocked),30)
+        depth[:3,10:15] = .95
+        pts = recover_floor(self.cam,depth,self.cfg,stacked=True)
+        self.assertEqual(np.count_nonzero(pts[:,2]>40),15)
+
+    def test_inward_offsets_at_middle_of_all_four_edges(self):
+        from packing import edge_centers
+        poly = np.array([[-10,-10],[10,-10],[10,10],[-10,10]])
+        region = np.array([[0,0],[0,180],[180,180],[180,0]])
+        sites = np.array(list(edge_centers(region,poly)))
+        for axis in (0,1):
+            middle = sites[np.isclose(sites[:,1-axis],90),axis]
+            for step in range(0,16,2):
+                for value in (10+step,170-step):
+                    self.assertTrue(np.any(np.isclose(middle,value,atol=.001)))

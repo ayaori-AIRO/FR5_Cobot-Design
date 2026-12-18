@@ -148,10 +148,19 @@ def observe_item(item, points, plane, existing=()):
     # On a horizontal hex prism the shoulders widen away from the roof.
     # Use a thinner top slice so their sloped returns do not bias the fit.
     band = 4 if item['shape'].startswith('HEX') and item['pose'] else 7
-    candidates = mask(points,poly,25) & (abs(delta)<band)
+    nearby = mask(points,poly,25)
+    # Keep the original height gate for identifying the roof. Use its interior
+    # to avoid bias from vertical faces, then resample the original cloud.
+    loading = item.get('zone') == BOX
     for previous in existing:
-        if previous['top'] >= item['top']-7:
-            candidates &= ~mask(points,outline(previous),2)
+        if previous['top'] >= item['top']-(2*band if loading else 7):
+            nearby &= ~mask(points,outline(previous),2)
+    candidates = nearby & (abs(delta)<band)
+    if loading:
+        core = candidates & mask(points,poly,-3)
+        if np.count_nonzero(core) >= 30:
+            offset = float(np.median(delta[core]))
+            candidates = nearby & (abs(delta-offset)<band) & (delta<=10)
     samples = points[candidates]
     require(len(samples)>=30,'적재 윗면 깊이 부족')
     measured = top_pose(item,samples)
@@ -162,7 +171,9 @@ def observe_item(item, points, plane, existing=()):
     hull = cv2.convexHull(np.float32(samples[:,:2]))
     coverage = cv2.intersectConvexConvex(hull,poly)[0] / area(poly)
     actual = height(samples,plane)
-    if item.get('zone') != BOX:
+    if loading:
+        require(abs(np.median(actual)-item['top'])<band,'적재 윗면 실측 높이 범위 초과')
+    else:
         slope = np.linalg.lstsq(samples[:,:2]-samples[:,:2].mean(0),actual-actual.mean(),rcond=None)[0]
         require(np.linalg.norm(slope)<.10,'배치 기울기 초과')
     shift = float(np.linalg.norm(np.subtract(measured['center'],item['center'])))

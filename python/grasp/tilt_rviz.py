@@ -47,11 +47,16 @@ def chain():
     return result
 
 
-def flange(joints):
+def link_poses(joints):
     pose = np.eye(4)
     for (origin, axis), q in zip(chain(), joints):
         pose = pose @ origin
         pose[:3, :3] = pose[:3, :3] @ Rotation.from_rotvec(q*axis).as_matrix()
+        yield pose
+
+
+def flange(joints):
+    pose = list(link_poses(joints))[-1]
     pose[:3, 3] += .1*pose[:3, 2]
     return pose
 

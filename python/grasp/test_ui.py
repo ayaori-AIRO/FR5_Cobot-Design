@@ -104,16 +104,32 @@ class ConsoleTest(unittest.TestCase):
             w.refresh()
             self.assertEqual(pane.picture.toImage().pixelColor(168,243),img.pixelColor(168,243))
 
+    def test_project_supply_inline_once(self):
+        w = self.window()
+        with patch.object(w, 'state_path') as path, patch.object(ui, 'QMessageBox') as modal:
+            path.exists.return_value = False
+            w.begin()
+            w.finished(0)
+            self.assertIn('중량 0/5',w.totals.text())
+            w.clearance.click()
+            self.assertEqual(w.task, 'scan')
+            self.assertTrue(w.clearance.isHidden())
+            self.assertFalse(modal.mock_calls)
+
     def test_supply_ack_and_stop(self):
         w=self.window()
         w.project=True
         w.start('supply','3')
-        with patch.object(ui.QMessageBox,'question',return_value=ui.QMessageBox.No):
+        w.required=3
+        with patch.object(ui.QMessageBox,'question') as ask:
             w.finished(0)
+            ask.assert_not_called()
         self.assertIsNone(w.task)
+        self.assertFalse(w.clearance.isHidden())
+        w.cancel()
+        self.assertTrue(w.clearance.isHidden())
         self.assertFalse(w.project)
         w.project=True
-        w.required=3
         w.resume_at=ui.time.monotonic()+15
         w.countdown()
         self.assertIn('공급 대기',w.status.text())

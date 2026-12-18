@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
-from threading import Thread
+from threading import Event, Thread
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -351,7 +351,27 @@ class WorktableTimeout(ValueError):
     """Only a missing frame window may trigger a fresh camera attempt."""
 
 
+class HeightExceeded(ValueError):
+    def __init__(self, limit, required, depth):
+        self.required = required
+        self.depth = depth
+        super().__init__(f'작업대 높이 초과 | 계획 최소 플랜지 Z {limit*1000:.1f} mm, '
+                         f'측정 필요 Z {required*1000:.1f} mm')
+
+
 def capture_worktable(camera, motion, after, target, config, minimum_z, *, colors=None):
+    # Height and timing failures have independent budgets. Never reuse stale frames.
+    for attempt in range(2):
+        try:
+            return timed_burst(camera, motion, after, target, config, minimum_z, colors=colors)
+        except HeightExceeded as exc:
+            if attempt or motion.stop.is_set():
+                raise
+            print(f'{exc} | 정지 상태에서 높이 재측정 1/1', flush=True)
+            after = max(camera.stamp_ns+1, motion.node.get_clock().now().nanoseconds)
+
+
+def timed_burst(camera, motion, after, target, config, minimum_z, *, colors=None):
     # A lost feedback interval cannot be recovered for old frame timestamps.
     for attempt in range(2):
         try:
@@ -417,10 +437,13 @@ def worktable_burst(camera, motion, after, target, config, minimum_z, *, colors=
     if not np.allclose(joints, target, atol=.01, rtol=0):
         raise ValueError("작업대 촬영 중 자세 변경")
     filtered = median_depth(frames)
-    # Keep the original height checks on raw depth as well.
-    for sample in (frames[0], frames[-1], filtered):
-        if clearance(camera, sample, config) > minimum_z:
-            raise ValueError("물체 높이가 변경됐습니다. 다시 계획하세요.")
+    if minimum_z is not None:
+        # A fresh burst must also clear the first and last raw-frame guards.
+        heights = [clearance(camera, sample, config) for sample in (frames[0], frames[-1], filtered)]
+        if max(heights) > minimum_z:
+            print('필요 플랜지 Z (mm) | 첫 장 %.1f · 마지막 %.1f · 중앙값 %.1f' %
+                  tuple(h*1000 for h in heights), flush=True)
+            raise HeightExceeded(minimum_z, max(heights), filtered)
     if colors is not None:
         colors[:] = [color for _, color in images]
     return image, filtered, flange, joints
@@ -482,7 +505,27 @@ def recheck_count(folder, config, motion, fixed, target, minimum_z):
     print(f'작업대 재검사 완료 | {len(objects)}개',flush=True)
 
 
-def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes=None, ready=None):
+def check_scan_start(motion, fixed, config, plan, prepare, ready, confirm):
+    """Only stationary preflight can replace a plan, never a partially executed scan."""
+    for attempt in range(2):
+        initial, path, minimum, routes = plan
+        confirm()
+        ready(initial)
+        colors = []
+        after = motion.node.get_clock().now().nanoseconds
+        try:
+            sample = capture_worktable(fixed, motion, after, initial, config, minimum, colors=colors)
+        except HeightExceeded as exc:
+            if attempt or motion.stop.is_set():
+                raise ValueError(f'{exc} | 재계획 후에도 높이 초과, 스캔 중단') from exc
+            print(f'{exc} | 새 측정값으로 스캔 경로 재계획 1/1', flush=True)
+            plan = prepare(exc.depth, exc.required)
+            continue
+        return plan, (sample, colors)
+
+
+def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes=None, ready=None,
+         worktable=None):
     from label_retry import POSES, follow, visit, recheck_routes
     routes = routes or {}
     started = time.monotonic()
@@ -528,8 +571,11 @@ def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes
             return folder
         after = motion.node.get_clock().now().nanoseconds
         if name == "front":
-            colors = []
-            fixed_frame = capture_worktable(fixed, motion, after, target, config, minimum_z, colors=colors)
+            if worktable is None:
+                colors = []
+                fixed_frame = capture_worktable(fixed, motion, after, target, config, minimum_z, colors=colors)
+            else:
+                fixed_frame, colors = worktable
             save_view(folder, "worktable", fixed, fixed_frame, fixed.transform, colors=colors)
             del colors
             if routes:
@@ -587,22 +633,37 @@ def run(node, feedback, *, slow=False, control=None):
             require(np.max(abs(motion.measured()-initial)) < .001, '시작 자세 변경')
             pose_check(stationary_pose(motion)[0], flange(initial))
 
-        def prepare():
+        def prepare(depth=None, required=0.):
             initial = motion.measured()
             require(np.allclose(initial, start, atol=.005, rtol=0), '저장한 정면 자세에서 시작하세요.')
             ready(initial)
-            frame = fixed.read(latest=True)
-            require(frame is not None and abs(node.get_clock().now().nanoseconds-fixed.stamp_ns)
-                    <= 500_000_000, '최신 작업대 깊이 영상이 필요합니다.')
-            minimum = clearance(fixed, frame[1], config) + .005
+            if depth is None:
+                after = node.get_clock().now().nanoseconds
+                depth = capture_worktable(fixed, motion, after, initial, config, None)[1]
+            minimum = max(clearance(fixed, depth, config), required) + .005
+            print(f'작업대 {DEPTH_FRAMES}장 중앙값 | 계획 최소 플랜지 Z {minimum*1000:.1f} mm', flush=True)
             from label_clearance import LabelScene
             from segmentation import segment
-            scene = LabelScene(*segment(fixed, frame[1], config), config['plane'])
+            scene = LabelScene(*segment(fixed, depth, config), config['plane'])
             path, routes = preview(motion, client, pub, poses, initial, minimum, scene, slow=slow)
             return initial, path, minimum, routes
 
-        def capture_plan(initial, path, minimum, routes):
-            ready(initial)
+        def capture_plan(plan):
+            def confirm():
+                if control is not None:
+                    require(control.confirm('scan') == 'A', '스캔 취소')
+                elif plan_changed.is_set():
+                    print('새 RViz 경로 확인 후 A를 누르세요. Q 중단', flush=True)
+                    while not approved.wait(.1):
+                        require(not motion.stop.is_set(), '스캔 취소')
+
+            def replan(depth, required):
+                updated = prepare(depth, required)
+                plan_changed.set()
+                return updated
+
+            checked, worktable = check_scan_start(motion, fixed, config, plan, replan, ready, confirm)
+            initial, path, minimum, routes = checked
 
             def realign(current, target):
                 from front_return import plan_home
@@ -613,24 +674,27 @@ def run(node, feedback, *, slow=False, control=None):
                 motion.execute_checked(trajectory)
 
             return scan(motion, fixed, wrist, path, config, minimum, realign=realign,
-                        routes=routes, ready=ready)
+                        routes=routes, ready=ready, worktable=worktable)
 
+        plan_changed, approved = Event(), Event()
         if control is not None:
-            plans = prepare()
-            require(control.confirm('scan') == 'A', '스캔 취소')
-            return capture_plan(*plans)
+            return capture_plan(prepare())
 
         while rclpy.ok():
             if job and job.done():
                 return job.result()
             display = np.hstack([cv2.resize(camera.preview(), (640, 480)) for camera in (fixed, wrist)])
             status = "Scanning / returning | Q stop" if job else ("A: move and capture" if plans else "P: preview")
+            if plan_changed.is_set() and not approved.is_set():
+                status = "Replanned | A: approve new RViz path | Q: stop"
             cv2.putText(display, status, (10, 30), 0, .7, (0, 255, 255), 2)
             cv2.imshow(title, display)
             key = cv2.waitKey(30) & 255
             if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                 break
             if job:
+                if plan_changed.is_set() and key in (ord("a"), ord("A")):
+                    approved.set()
                 continue
             if key in (ord("p"), ord("P")):
                 plans = None
@@ -640,7 +704,7 @@ def run(node, feedback, *, slow=False, control=None):
                 except (ValueError, TimeoutError) as error:
                     print(error, flush=True)
             elif key in (ord("a"), ord("A")) and plans:
-                job = executor.submit(capture_plan, *plans)
+                job = executor.submit(capture_plan, plans)
     finally:
         motion.stop.set()
         executor.shutdown(wait=True)

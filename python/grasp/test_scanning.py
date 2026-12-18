@@ -11,6 +11,77 @@ import scanning
 from silhouette import filter_pixels, outline
 
 
+class ScanHeightTest(unittest.TestCase):
+    def setUp(self):
+        self.motion, self.camera = Mock(), Mock()
+        self.motion.stop.is_set.return_value = False
+        self.target = np.zeros(6)
+        self.motion.feedback.at_rest.return_value = np.eye(4), self.target
+        self.clock = self.motion.node.get_clock.return_value
+        self.clock.now.return_value.nanoseconds = 1
+        self.plan = (self.target, 'first', .4, {})
+        self.updated = (self.target, 'second', .425, {'new': True})
+        self.prepare = Mock(return_value=self.updated)
+        self.confirm = Mock()
+
+    def frames(self, values):
+        stamps = iter(enumerate(values, 1))
+
+        def read():
+            t, value = next(stamps)
+            self.clock.now.return_value.nanoseconds = self.camera.stamp_ns = t
+            return None, np.full((2, 2), value, dtype=float)
+
+        self.camera.read.side_effect = read
+        self.camera.read_color.side_effect = lambda: (self.camera.stamp_ns, self.camera.stamp_ns)
+
+    def check(self):
+        with patch('scanning.clearance', side_effect=lambda cam, depth, cfg: depth[0, 0]):
+            return scanning.check_scan_start(self.motion, self.camera, {}, self.plan,
+                                             self.prepare, Mock(), self.confirm)
+
+    def test_planning_burst_uses_median(self):
+        self.frames([.8] + [.38]*13 + [.9])
+        sample = scanning.capture_worktable(self.camera, self.motion, 1, self.target, {}, None)
+        np.testing.assert_allclose(sample[1], .38)
+        self.assertEqual(self.camera.read.call_count, 15)
+
+    def test_one_raw_spike_uses_fresh_burst_without_replan(self):
+        self.frames([.42] + [.38]*14 + [.39]*15)
+        plan, (sample, colors) = self.check()
+        self.assertIs(plan, self.plan)
+        self.prepare.assert_not_called()
+        np.testing.assert_allclose(sample[1], .39)
+        self.assertEqual(colors, list(range(16, 31)))
+
+    def test_replan_and_verify_before_moving(self):
+        self.frames([.41]*15 + [.42]*15 + [.419]*15)
+        plan, (sample, colors) = self.check()
+        self.prepare.assert_called_once()
+        depth, required = self.prepare.call_args.args
+        np.testing.assert_allclose(depth, .42)
+        self.assertAlmostEqual(required, .42)
+        self.assertIs(plan, self.updated)
+        self.assertEqual(self.confirm.call_count, 2)
+        self.assertEqual(colors, list(range(31, 46)))
+        self.motion.execute_checked.assert_not_called()
+
+    def test_replan_limit(self):
+        self.frames([.42]*30 + [.45]*30)
+        with self.assertRaisesRegex(ValueError, '재계획 후에도'):
+            self.check()
+        self.prepare.assert_called_once()
+        self.motion.execute_checked.assert_not_called()
+
+    def test_cancel_on_new_plan(self):
+        self.frames([.42]*30)
+        self.confirm.side_effect = [None, ValueError('취소')]
+        with self.assertRaisesRegex(ValueError, '취소'):
+            self.check()
+        self.assertEqual(self.camera.read.call_count, 30)
+        self.motion.execute_checked.assert_not_called()
+
+
 class FrontReturnTest(unittest.TestCase):
     def setUp(self):
         self.motion = Mock()

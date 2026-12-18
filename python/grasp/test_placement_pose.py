@@ -183,6 +183,30 @@ class PlacementTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'배치 기울기 초과'):
             observe_item(item(zone=BUFFER),points,np.zeros(3))
 
+    def test_roof_area_uses_measured_height(self):
+        points = cloud()
+        points[:,2] -= 5
+        rim = (abs(points[:,0])>21) | (abs(points[:,1])>26)
+        points[rim,2] -= 3
+        # Only the centre is within 7 mm of plan. The rim is near the measured top.
+        with self.assertRaisesRegex(ValueError,'기준 60%'):
+            observe_item(item(),points[~rim],np.zeros(3))
+        measured = observe_item(item(),points,np.zeros(3))
+        np.testing.assert_allclose(measured['center'],[0,0],atol=.2)
+        self.assertAlmostEqual(measured['top'],50.)
+        with self.assertRaisesRegex(ValueError,'기준 60%'):
+            observe_item(item(zone=BUFFER),points,np.zeros(3))
+
+    def test_roof_recenter_excludes_floor_and_lower_neighbor(self):
+        points = cloud()
+        core = points[(abs(points[:,0])<=19) & (abs(points[:,1])<=24)] - [0,0,5]
+        neighbor = item(center=[61,0],top=46)
+        scene = np.vstack([core,points-[0,0,55],cloud(61)-[0,0,9]])
+        with self.assertRaisesRegex(ValueError,'기준 60%'):
+            observe_item(item(),scene,np.zeros(3),[neighbor])
+        with self.assertRaisesRegex(ValueError,'깊이 부족'):
+            observe_item(item(),points-[0,0,9],np.zeros(3))
+
     def test_moved_and_rotated_box(self):
         measured = observe_item(item(),cloud(9,-5,12),np.zeros(3))
         np.testing.assert_allclose(measured['center'],[9,-5],atol=.2)

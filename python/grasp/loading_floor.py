@@ -10,6 +10,7 @@ import numpy as np
 REFERENCE = Path(__file__).with_name('config') / 'loading_floor_edge.json'
 EDGE_MM = 8.
 TOL_MM = 3.
+MISSING_MM = -100.  # Reserved reference value outside the low-return range.
 
 
 def signature(config):
@@ -38,12 +39,16 @@ def build_reference(config, rays, origin, depths):
         raise ValueError('빈 적재함 깊이 중앙값 5세트 필요')
     values = (depths[:, band] * dot[band] - target) * 1000
     valid = (depths[:, band] > 0) & np.isfinite(values)
-    # Never learn positive returns, persistent holes or large drop-offs.
+    # Learn persistent dropouts separately. Reject any contrary raised,
+    # non-finite or deep return, even if the other four frames were blank.
+    missing = depths[:, band] == 0
+    holes = (missing.sum(axis=0) >= 4) & np.all(
+        missing | (valid & (values >= -30) & (values <= 0)), axis=0)
     med = np.median(np.where(valid, values, np.inf), axis=0)
     stable = (np.sum(valid & (abs(values-med) <= TOL_MM), axis=0) >= 4)
     keep = stable & (med >= -30) & (med <= -8)
     ref = np.zeros(band.shape, dtype=np.int16)
-    ref[band] = np.where(keep, np.rint(med*10), 0).astype(np.int16)
+    ref[band] = np.where(holes, MISSING_MM*10, np.where(keep, np.rint(med*10), 0))
     rows = {}
     for y in np.flatnonzero(ref.any(axis=1)):
         x = np.flatnonzero(ref[y])
@@ -64,12 +69,22 @@ def load_reference(key, shape):
     return ref
 
 
-def matching_edge(config, mask, floor, delta, valid):
+def matching_edge(config, mask, floor, delta, depth):
+    valid = depth > 0
     ref = load_reference(signature(config), mask.shape)
     if ref is None:
         return np.zeros(len(delta), dtype=bool)
     baseline = ref[mask]
-    return (valid & (delta <= -.010) & (delta >= -.030)
-            & (edge_distance(floor[:, :2], config) <= EDGE_MM)
-            & (baseline <= -8) & (baseline >= -30)
-            & (abs(delta*1000 - baseline) <= TOL_MM))
+    distance = edge_distance(floor[:, :2], config)
+    match = (valid & (delta <= -.010) & (delta >= -.030)
+             & (baseline <= -8) & (baseline >= -30)
+             & (abs(delta*1000 - baseline) <= TOL_MM))
+    holes = (depth == 0) & (baseline == MISSING_MM) & (distance <= EDGE_MM)
+    if holes.any():
+        # Require three nearby real floor observations beyond the edge strip.
+        from scipy.spatial import cKDTree
+        clear = valid & (abs(delta) < .010) & (distance > EDGE_MM) & (distance <= EDGE_MM+12)
+        if clear.sum() >= 3:
+            tree = cKDTree(floor[clear, :2])
+            match[holes] = tree.query(floor[holes, :2], k=3)[0][:, 2] <= .012
+    return match & (distance <= EDGE_MM)

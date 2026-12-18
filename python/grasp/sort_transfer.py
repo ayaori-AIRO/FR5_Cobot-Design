@@ -86,7 +86,7 @@ def recover_floor(camera, depth, config, *, stacked=False, repick=False):
         # Apply after connected-component filtering so nearby invalid pixels
         # cannot disappear just because an edge return was corrected.
         from loading_floor import matching_edge
-        blocked &= ~matching_edge(config, mask, floor, delta, depth[mask] > 0)
+        blocked &= ~matching_edge(config, mask, floor, delta, depth[mask])
     if repick:
         # A measured elevated return is retained at its actual XYZ. Its ray's
         # intersection with the floor is not a second obstacle during pickup.
@@ -101,8 +101,7 @@ def recover_floor(camera, depth, config, *, stacked=False, repick=False):
     return np.vstack((floor[blocked], elevated[nearby]))*1000
 
 
-def observe(camera, config, motion, wrist=False, *, stacked=False, frames=None):
-    from buffer_area import check_pose, viewpoint
+def read_depth(camera, motion, frames=None):
     clock = motion.node.get_clock()
     after = clock.now().nanoseconds
     deadline = time.monotonic()+6
@@ -118,9 +117,15 @@ def observe(camera, config, motion, wrist=False, *, stacked=False, frames=None):
         depths.append(pair[1])
         after = camera.stamp_ns+1
     require(abs(clock.now().nanoseconds-after) < 500_000_000, '목적지 깊이 지연')
+    return median_depth(depths)
+
+
+def observe(camera, config, motion, wrist=False, *, stacked=False, frames=None):
+    from buffer_area import check_pose, viewpoint
+    depth = read_depth(camera, motion, frames)
     if wrist:
         check_pose(viewpoint(), motion.feedback.at_rest(camera.stamp_ns))
-    return recover_floor(camera, median_depth(depths), config, stacked=stacked, repick=frames is not None)
+    return recover_floor(camera, depth, config, stacked=stacked, repick=frames is not None)
 
 
 @dataclass
@@ -129,6 +134,7 @@ class Area:
     obstacles: np.ndarray
     solids: tuple = ()
     released: object = None
+    roof: dict = None
 
     @property
     def plane(self):
@@ -439,7 +445,10 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
     del preview.trajectory[3+len(prefix):]
     transfers = []
     after_release = np.vstack((obstacles, placed))
-    for index, (label, goal) in enumerate(route[first:], start=first):
+    steps = list(enumerate(route[first:], start=first))
+    if area.roof is not None:
+        steps.insert(6-first, (5, (ROOF_VIEW, roof_view(area.roof, area.plane))))
+    for index, (label, goal) in steps:
         if (direct and index == 1) or (next_pick is not None and index == 6):
             continue
         if direct and index == 2:
@@ -488,7 +497,31 @@ def plan_transfer(planner, name, area, plane, payload, others, start, front, dis
     raise ValueError(f'{name} 배치 불가 | {error}')
 
 
-def deliver(route, motion, send, held):
+ROOF_VIEW = '적재 윗면 손목 확인'
+
+
+def roof_view(row, plane):
+    from scanning import wrist_transform
+    xy = np.asarray(row['center'])
+    optical = np.diag([1., -1., -1., 1.])
+    optical[:3,3] = np.r_[xy, height(plane,xy)+row['top']+330]/1000
+    return optical @ np.linalg.inv(wrist_transform())
+
+
+def wrist_roof(camera, motion, goal):
+    from scanning import wrist_transform
+    def capture():
+        depth = read_depth(camera, motion)
+        measured, _ = motion.feedback.at_rest(camera.stamp_ns)
+        pose_check(measured, goal)
+        transform = measured @ wrist_transform()
+        ok = depth > 0
+        points = camera.optical_rays[ok]*depth[ok,None]
+        return (points @ transform[:3,:3].T + transform[:3,3])*1000
+    return retry_read(motion, capture, FEEDBACK_TIMEOUT)
+
+
+def deliver(route, motion, send, held, *, inspect=None):
     """Follow the selected preview only. Never release on an unverified arrival."""
     for idx, (label, goal, _, trajectory) in enumerate(route.legs):
         def guard():
@@ -503,6 +536,10 @@ def deliver(route, motion, send, held):
         time.sleep(.4)
         wait_arrival(motion, goal, guard)
         guard()
+        if label == ROOF_VIEW:
+            require(idx > route.release and inspect is not None, '손목 검증 순서 오류')
+            inspect(goal)
+            guard()
         if idx == route.release:
             measured, _ = stationary_pose(motion, guard=guard)
             pose_check(measured, goal)

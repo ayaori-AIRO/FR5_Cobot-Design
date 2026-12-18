@@ -515,7 +515,7 @@ def checked_stack(rows, region, measured=None):
     return report
 
 
-def edge_centers(region, poly):
+def edge_centers(region, poly, *, refine=True):
     """Translate the footprint up to the actual edges of a convex loading area."""
     # The four calibrated edges need not form a perfect rectangle. Inset
     # each by the footprint extent along its own inward-facing normal.
@@ -535,9 +535,16 @@ def edge_centers(region, poly):
         if np.any(normals@xy < limits-1e-7):
             return
         vertices.append(xy)
-    for a,b in zip(vertices,vertices[1:]+vertices[:1]):
+    for i, (a,b) in enumerate(zip(vertices,vertices[1:]+vertices[:1])):
         length = np.linalg.norm(a-b)
-        yield from np.linspace(a,b,max(1,math.ceil(length/16)),endpoint=False)
+        sites = np.linspace(a,b,max(1,math.ceil(length/16)),endpoint=False)
+        yield from sites
+        if refine:
+            # Fill the first grid interval inward along the entire edge.
+            inward = normals[i] / np.linalg.norm(normals[i])
+            for step in range(2, 16, 2):
+                shifted = sites + step*inward
+                yield from shifted[np.all(shifted@normals.T >= limits-1e-7, axis=1)]
         # Search either end of every edge before moving a full grid cell.
         for step in (2., 4., 6., 8., 10., 12., 14.):
             if step < length/2:
@@ -562,6 +569,9 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
     tops = [] if buffer or label.startswith('H') else [
         p for p in placed if p['code'][0] in 'NH']
     sites = [(np.array(p['center']),p['top']) for p in tops]
+    if fixed:
+        sites.extend((np.array(p['center'])+delta,p['top']) for p in tops
+                     for delta in np.array([[8,0],[-8,0],[0,8],[0,-8]])@axis)
     for i,p in enumerate(tops):
         for q in tops[:i]:
             if abs(p['top']-q['top']) <= LEVEL_TOL:
@@ -593,7 +603,7 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                         zip(grid,bounds.min(0)+inset,bounds.max(0)-inset)]
             floor = [(xy@axis+center, 0.) for xy in np.array(np.meshgrid(*grid)).reshape(2,-1).T]
             if not buffer:
-                floor.extend((xy,0.) for xy in edge_centers(region,poly))
+                floor.extend((xy,0.) for xy in edge_centers(region,poly,refine=fixed))
             if gap:
                 offsets = np.array([[gap,gap],[gap,-gap],[-gap,gap],[-gap,-gap]])
                 padded = cv2.convexHull(np.float32((poly[:,None,:]+offsets).reshape(-1,2))).reshape(-1,2)

@@ -349,6 +349,48 @@ class MeasuredGeometryTest(unittest.TestCase):
             measure(np.full((200,3),np.nan),np.zeros(3))
 
 
+class LoadingPolicyTest(unittest.TestCase):
+    def test_wrist_projection_and_shadow(self):
+        from project_run import needs_wrist
+        config = dict(plane=[0,0,0], vertices_m=[[x,y,0] for x,y in
+                      [(-.2,-.2),(.2,-.2),(.2,.2),(-.2,.2)]],
+                      camera=dict(transform=[[1,0,0,-.2],[0,-1,0,0],[0,0,-1,.6],[0,0,0,1]],
+                                  shape=[480,640],k=[400,0,320,0,400,240,0,0,1],d=[0]*5))
+        row = dict(unit(),z=0,top=50)
+        self.assertFalse(needs_wrist(row,[],config))
+        self.assertTrue(needs_wrist(dict(row,top=340),[],config))
+        self.assertTrue(needs_wrist(row,[dict(row,center=[-90,0],top=300)],config))
+        self.assertFalse(needs_wrist(row,[dict(row,center=[90,0],top=300)],config))
+
+    def test_floor_reservation_ends_after_five_heavy(self):
+        from project_run import rank_loading
+        region = np.array([[-200,-200],[200,-200],[200,200],[-200,200]])
+        lower = dict(unit('B4','H1'),z=0,top=70)
+        floor = dict(unit(),z=0,top=40,score=100)
+        stack = dict(unit(),z=70,top=110,score=0)
+        plans = [floor,stack]
+        rank_loading(plans,region,None,[lower])
+        self.assertIs(plans[0],stack)
+        rank_loading(plans,region,None,[lower]+[dict(lower,center=[x,y])
+                     for x in (-120,120) for y in (-120,120)])
+        self.assertIs(plans[0],floor)
+
+    def test_remove_isolated_only_after_two_clear_readings(self):
+        from types import SimpleNamespace
+        job = Project.__new__(Project)
+        job.rows = [dict(unit(),zone=BOX,z=0,top=40)]
+        sorter = SimpleNamespace(box=None,box_config=dict(plane=[0,0,0]),motion=None)
+        roof = np.array([[x,0.,40.] for x in range(-4,5)])
+        suspect = np.vstack((roof,[0,0,51]))
+        new = np.vstack((roof,[100,0,72]))
+        with patch.object(job,'verify_scene'), patch('sort_transfer.observe',side_effect=[suspect,new,roof]):
+            points = job.box_scene(sorter).obstacles
+            self.assertNotIn(51,points[:,2])
+            self.assertIn(72,points[:,2])
+        with patch.object(job,'verify_scene'), patch('sort_transfer.observe',side_effect=[suspect,roof,suspect]):
+            self.assertIn(51,job.box_scene(sorter).obstacles[:,2])
+
+
 class LoadingEdgeTest(unittest.TestCase):
     def test_measured_heavy_touches_two_calibrated_edges(self):
         from packing import checked_stack
