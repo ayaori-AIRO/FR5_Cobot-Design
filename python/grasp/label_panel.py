@@ -178,7 +178,7 @@ class LabelPanel(QWidget):
             name, color = caption(row['code'])
             camera_text = ('작업대 ✓' if True in cameras else '작업대 —') + ('    손목 ✓' if False in cameras else '    손목 —')
             if row['code'] == 'N0':
-                camera_text = f"바닥면 확인 {row['bare_frames']}장 · 라벨 없음"
+                camera_text = f"바닥면 검사 {row.get('bottom_frames', 0)}장 · 라벨 미검출"
             item = QListWidgetItem(f"물체 {row['id']}   {name}\n{camera_text}")
             item.setForeground(QColor(color))
             if hits and row['code'] != 'conflict':

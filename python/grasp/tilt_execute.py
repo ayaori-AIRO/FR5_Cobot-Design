@@ -14,7 +14,7 @@ from scipy.spatial import ConvexHull, cKDTree
 
 from camera import Camera, DEPTH_FRAMES, median_depth
 from hex_tilt_preview import review
-from pick_one import (check_held, command, gripper_state, opening, perform, pose_check,
+from pick_one import (held_path, scan_specs, check_held, command, gripper_state, opening, perform, pose_check,
                       report_scene_mode, require, verify_live, wait_arrival)
 from reconstruction import read_view
 from scanning import JOINTS, FlangeFeedback, ScanReplay as Replay, wrist_transform, execute_once, stationary_pose
@@ -227,7 +227,7 @@ def verify_vertical(folder, goal, model, edges, number, observe, confirm):
 
 
 def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode='경사', *,
-                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None, dispatch=None, sorter=None):
+                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None, dispatch=None, sorter=None, spec=None):
     validate_legs(legs, return_front=return_front)
     initial = entry if entry is not None else (start, front)
 
@@ -259,6 +259,7 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
             require(opening(send) >= 98 and gripper_state(send) == 1, '열림 확인 실패')
         else:
             check_held(send, held)
+            trajectory = held_path(trajectory, spec)
         print(label, flush=True)
         held_guard = None if held is None else lambda: check_held(send, held)
         execute_once(motion, trajectory, held_guard)
@@ -273,7 +274,7 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
             for step, (name, expected, _, path) in enumerate(extra):
                 guard()
                 print(name, flush=True)
-                execute_once(motion, path, guard)
+                execute_once(motion, held_path(path, spec), guard)
                 time.sleep(.4)
                 wait_arrival(motion, expected, guard)
                 if step == bottom.PRESENT_STEP:
@@ -403,9 +404,9 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         if stop is not None:
             motion.stop = stop
         sorter = Sorter(node, codes, motion, config, start, front, pub, confirm, project=project) if sorting else None
-        if sorter is not None and project is None:
-            report = json.loads((folder/'reconstruction.json').read_text())
-            sorter.specs = {r['id']:r.get('spec') for r in report['objects']}
+        specs = project.specs if project is not None else scan_specs(folder)
+        if sorter is not None:
+            sorter.specs = specs
         report_scene_mode(live_check)
         camera = Camera(node, depth_only=True) if live_check else None
         wrist = (Camera(node, "wrist", depth_only=True, queue_size=2*DEPTH_FRAMES)
@@ -552,6 +553,8 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             while True:
                 try:
                     opts = {'inspection': (inspections[i], photograph)} if i in inspections else {}
+                    if specs.get(i):
+                        opts['spec'] = specs[i]
                     if dispatch is not None:
                         opts.update(dispatch=dispatch, sorter=sorter)
                     execute_cycle(motion, send, legs, width, start, front, validate_scene,

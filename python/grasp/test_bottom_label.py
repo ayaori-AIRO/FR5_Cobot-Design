@@ -68,17 +68,31 @@ class BottomTest(TestCase):
             self.assertEqual(priority(result), priority(dict(code='N1')))
             self.assertFalse(bottom.pending(folder, [1]))
 
-    def test_conflict_and_missing_face_never_become_normal(self):
+    def test_no_valid_detection_is_normal_even_without_depth(self):
         self.assertEqual(self.inspect([[]]*8, allow_unlabeled=False)['code'], 'unknown')
         self.depth = 0.
-        self.assertEqual(self.inspect([[]]*8)['code'], 'unknown')
+        result = self.inspect([[]]*8)
+        self.assertEqual(result['code'], 'N0')
+        self.assertEqual(result['bare_frames'], 0)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'labels.json'
+            path.write_text(json.dumps(dict(objects=[dict(id=2, code='unknown')])))
+            bottom.record(path.parent, 2, result)
+            row = json.loads(path.read_text())['objects'][0]
+            import sort_transfer as sort
+            self.assertEqual(row['code'], 'N0')
+            self.assertEqual(sort.labels(path.parent, [2]), ([2], {2:'N0'}))
+
+    def test_no_image_is_not_an_inspection(self):
+        with patch.object(bottom.time, 'monotonic', side_effect=[0., 4.]):
+            self.assertEqual(self.inspect([])['code'], 'unknown')
 
     def test_background_and_neighbor_rejected(self):
         self.depth = .65
-        self.assertEqual(self.inspect([[self.hit]]*8)['code'], 'unknown')
+        self.assertEqual(self.inspect([[self.hit]]*8)['code'], 'N0')
         self.depth = .5
         self.hit.quad += 35
-        self.assertEqual(self.inspect([[self.hit]]*8)['code'], 'unknown')
+        self.assertEqual(self.inspect([[self.hit]]*8)['code'], 'N0')
 
     def test_one_frame_and_conflict(self):
         self.assertEqual(self.inspect([[self.hit, self.hit]] + [[]]*7)['code'], 'unknown')

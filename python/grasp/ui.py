@@ -222,8 +222,11 @@ class Console(QMainWindow):
         self.supply_timer.timeout.connect(self.countdown)
         self.launch = QPushButton('▶  START')
         self.launch.setStyleSheet('QPushButton:enabled {background:#61eed1; color:#101318; font-weight:bold; font-size:19px;}')
-        self.launch.clicked.connect(lambda: self.begin())
+        self.awaiting_supply = False
+        self.launch.clicked.connect(lambda: self.resume_supply() if self.awaiting_supply else self.begin())
+        self.launch.setToolTip('정면 자세, 그리퍼 개방, 이동 경로와 비상정지를 확인하세요. START를 누르면 공급 수량 확인 후 자동으로 움직입니다.')
         side.addWidget(self.launch)
+        side.addWidget(QLabel('작업자 이탈 확인 후 시작'))
         side.setSpacing(7)
         self.actions = {}
         for (key, title), path in zip(ACTIONS.items(), PATHS):
@@ -254,10 +257,6 @@ class Console(QMainWindow):
         self.stop.setObjectName('stop')
         self.stop.clicked.connect(self.cancel)
         self.stop.setToolTip('소프트웨어 중단 요청입니다. 비상정지 기능이 아닙니다.')
-        self.clearance = QPushButton('작업자 이탈 확인 · 계속')
-        self.clearance.clicked.connect(self.resume_supply)
-        self.clearance.hide()
-        side.addWidget(self.clearance)
         side.addWidget(self.stop)
         self.review = QPushButton('최근 스캔 열람')
         self.review.clicked.connect(lambda: self.start('review'))
@@ -516,11 +515,12 @@ class Console(QMainWindow):
         self.project = True
         self.show_inventory(state)
         self.required = min(3,state['target']-state['count'])
-        self.start('supply', str(self.required))
+        self.initial_deadline = time.monotonic() + 10
+        self.start('initial_supply', str(self.required))
 
     def resume_supply(self):
-        if self.project and not self.task and not self.clearance.isHidden():
-            self.clearance.hide()
+        if self.project and not self.task and self.awaiting_supply:
+            self.awaiting_supply = False
             self.start('scan', str(self.required))
 
     def countdown(self):
@@ -539,9 +539,15 @@ class Console(QMainWindow):
         if not ok:
             self.project = False
             return
-        if task == 'supply':
+        if task == 'initial_supply':
+            if time.monotonic() >= self.initial_deadline:
+                self.project = False
+                self.report('최초 공급 확인 지연 · 작업자 이탈 확인 후 START를 다시 누르세요.')
+                return
+            self.start('scan', str(self.required))
+        elif task == 'supply':
             self.report('자동 운전 대기 · 정면 자세, 그리퍼 개방, 적재함·버퍼, 경로, 작업자 이탈 및 비상정지 확인 후 계속')
-            self.clearance.show()
+            self.awaiting_supply = True
         elif task == 'scan' and self.ready:
             self.tabs.setCurrentIndex(0)
             self.start('execute')
@@ -581,7 +587,10 @@ class Console(QMainWindow):
         self.stop.setVisible(self.project or self.task == 'simulate' or
                              (self.task in self.actions and not getattr(self, 'rendering', False)))
         self.review.setEnabled(idle)
-        for widget in (self.launch, self.target, self.simulate, self.reset_job):
+        self.launch.setText('▶  이탈 확인 · 계속' if self.awaiting_supply else '▶  START')
+        self.launch.setEnabled((idle or (self.awaiting_supply and self.project and not self.task))
+                               and not self.review_only)
+        for widget in (self.target, self.simulate, self.reset_job):
             widget.setEnabled(idle and not self.review_only)
 
     def show_result(self):
@@ -643,7 +652,7 @@ class Console(QMainWindow):
         else:
             self.tabs.setCurrentIndex(2 if task=='simulate' else 0)
         self.controls()
-        name = {'simulate':'모의 적재','supply':'공급 확인'}.get(task,'최근 결과')
+        name = {'simulate':'모의 적재','initial_supply':'최초 공급 확인','supply':'공급 확인'}.get(task,'최근 결과')
         self.report(ACTION_NAMES.get(task, name)+' 준비 중')
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -754,7 +763,7 @@ class Console(QMainWindow):
                 self.cancel()
 
     def cancel(self):
-        self.clearance.hide()
+        self.awaiting_supply = False
         self.cancelled = True
         self.stop.setEnabled(False)
         self.supply_timer.stop()

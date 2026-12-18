@@ -191,9 +191,8 @@ def inside_face(hit, mask, depth, rays, origin, face):
     return np.mean((depth[pixels] > 0) & (error < .012)) >= .65
 
 
-# N0 denotes an observed bare face, never a sticker template.
+# N0 denotes no valid detections after bottom inspection, never a sticker template.
 UNLABELED = 'N0'
-MIN_BARE_FRAMES = 2
 
 
 def inspect(motion, camera, model, config, face, guard, *, allow_unlabeled=True):
@@ -207,7 +206,6 @@ def inspect(motion, camera, model, config, face, guard, *, allow_unlabeled=True)
     projected_rays = camera.rays[pixels] @ normal
     offset = (camera.origin - face.mean(0)/1000) @ normal
     bare_frames = 0
-    possible_label = False
     after = motion.node.get_clock().now().nanoseconds
     deadline = time.monotonic()+3.
     votes = {}
@@ -223,14 +221,12 @@ def inspect(motion, camera, model, config, face, guard, *, allow_unlabeled=True)
         image, depth = pair
         frames += 1
         seen = set()
-        # Missing frames or background depth cannot establish that a face is bare.
+        # Keep depth coverage for diagnostics only.
         z = depth[pixels]
         visible = z.size and np.mean((z > 0) & (abs(offset + projected_rays*z) < .012)) >= .65
         if visible:
             bare_frames += 1
         for hit in model.detect(image):
-            if cv2.intersectConvexConvex(footprint, np.asarray(hit.quad, np.float32))[0] > 0:
-                possible_label = True
             if hit.label_id in seen or hit.similarity < .82:
                 continue
             if inside_face(hit, mask, depth, camera.rays, camera.origin, face):
@@ -244,10 +240,15 @@ def inspect(motion, camera, model, config, face, guard, *, allow_unlabeled=True)
         code, hits = next(iter(votes.items()))
         if len(hits) >= 2:
             result['code'] = code
-    elif allow_unlabeled and not possible_label and bare_frames >= MIN_BARE_FRAMES:
+    elif allow_unlabeled and frames > 0:
         result.update(code=UNLABELED, bare_frames=bare_frames)
-        print(f'바닥면 확인 {bare_frames}장 | 라벨 없음 → 일반', flush=True)
-    if result['code'] != 'unknown':
+        print(f'바닥면 검사 {frames}장 | 깊이 확인 {bare_frames}장 | 유효 라벨 미검출 → 일반 N0', flush=True)
+    if result['code'] == 'unknown':
+        reason = ('라벨 검출 1장' if votes else '검사 영상 수신 실패' if not frames
+                  else '스캔 라벨 충돌')
+        result['diagnostic'] = dict(reason=reason, visible_frames=bare_frames, frames=frames)
+        print(f'바닥 라벨 미확인 | {reason} | 유효 바닥면 {bare_frames}/{frames}장', flush=True)
+    else:
         for hits in votes.values():
             best = max(hits, key=lambda h: h['similarity'])
             best.update(bottom=True, detected_frames=len(hits), total_frames=frames)
@@ -263,6 +264,10 @@ def record(folder, number, result, *, expected='unknown'):
     if expected == 'conflict':
         row['scan_hits'] = row.get('hits', [])
     row.update(code=result['code'], hits=result['hits'], bottom_frames=result['frames'])
+    if 'diagnostic' in result:
+        row['bottom_diagnostic'] = result['diagnostic']
+    else:
+        row.pop('bottom_diagnostic', None)
     if row['code'] == UNLABELED:
         row['bare_frames'] = result['bare_frames']
     tmp = path.with_suffix('.tmp')

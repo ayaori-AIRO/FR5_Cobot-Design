@@ -60,6 +60,28 @@ class TiltExecutionTest(unittest.TestCase):
             execute_cycle(self.motion, send, self.legs if return_front else self.legs[:5],
                           69.2, np.zeros(6), self.front, check, return_front=return_front, inspection=inspection, dispatch=dispatch, **opts)
 
+    def test_large_cylinder_only_while_held(self):
+        for _, _, _, tr in self.legs:
+            p = tr.joint_trajectory.points[-1]
+            p.time_from_start.nanosec = 650000000
+            p.velocities = [1.]
+            p.accelerations = [-1.]
+        self.simulate(spec=dict(shape='CYL', size_mm=[60, 45]),
+                      inspection=([self.legs[2]]*4, lambda *_: False))
+        for call in self.motion.execute_checked.call_args_list:
+            p = call.args[0].joint_trajectory.points[-1]
+            held = p.positions[0] in (2, 3)
+            self.assertEqual(p.time_from_start.sec, int(held))
+            self.assertAlmostEqual(p.velocities[0], .65 if held else 1.)
+            self.assertAlmostEqual(p.accelerations[0], -.65**2 if held else -1.)
+        self.assertEqual(self.legs[2][-1].joint_trajectory.points[-1].time_from_start.nanosec, 650000000)
+
+    def test_small_cylinder_and_other_shapes_keep_speed(self):
+        from pick_one import held_path
+        for spec in (None, dict(shape='CYL', size_mm=[50, 80]), dict(shape='BOX', size_mm=[70,70,70]),
+                     dict(shape='HEX', size_mm=[69,90])):
+            self.assertIs(held_path(self.legs[2][-1], spec), self.legs[2][-1])
+
     def test_bottom_after_lift_before_placement(self):
         def photograph(pose, guard):
             guard()

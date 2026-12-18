@@ -187,8 +187,44 @@ class SortTest(unittest.TestCase):
         self.assertEqual(np.count_nonzero(pickup[:,0]>=200),25)
         self.assertAlmostEqual(max(points[:, 2]), 100)
         self.assertTrue(np.any(points[:, 0] >= 200))
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(s.FloorMeasurementError, '바닥 관측 부족'):
             s.recover_floor(camera, z*0, config)
+        with self.assertRaisesRegex(s.FloorMeasurementError, '바닥 높이 불일치'):
+            s.recover_floor(camera, z*0 + .994, config)
+
+    def test_buffer_only_corrects_repeatable_low_floor(self):
+        y, x = np.indices((32, 32))
+        camera = SimpleNamespace(origin=np.array([0., 0., 1.]), signature={}, stamp_ns=100,
+                                 rays=np.dstack((x*.01, y*.01, -np.ones_like(x))))
+        config = dict(camera={}, plane=[0, 0, 0],
+                      vertices_m=[[0,0,0],[.31,0,0],[.31,.31,0],[0,.31,0]], corners=[[0,0],[31,0],[31,31],[0,31]])
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        z = np.full(x.shape, 1.0054)
+        z[10:15, 10:15] -= .054
+        z[20:25, 20:25] = 0
+        with patch('buffer_area.check_pose') as pose, patch.object(s, 'read_depth', side_effect=[z,z]):
+            points = s.observe_buffer(camera, config, motion, None)
+            self.assertEqual(pose.call_count, 2)
+            self.assertEqual(len(points), 75)
+            self.assertAlmostEqual(points[:,2].max(), 54)
+            self.assertEqual(config['plane'], [0,0,0])
+        for other in (z+.002, z-.011, z+.003, z + (x<16)*.006):
+            with patch('buffer_area.check_pose'), patch.object(s, 'read_depth', side_effect=[z,other]):
+                with self.assertRaises(s.FloorMeasurementError):
+                    s.observe_buffer(camera, config, motion, None)
+        motion.execute_checked.assert_not_called()
+
+    def test_buffer_floor_single_retry(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        bad = s.FloorMeasurementError('바닥 관측 부족')
+        with patch.object(s, 'observe', side_effect=[bad, 'points', bad, bad]) as read:
+            self.assertEqual(s.observe_buffer(None, {}, motion, None), 'points')
+            with self.assertRaisesRegex(s.FloorMeasurementError, '버퍼 바닥 관측 부족'):
+                s.observe_buffer(None, {}, motion, None)
+            self.assertEqual(read.call_count, 4)
+        motion.execute_checked.assert_not_called()
 
     def test_buffer_retry_discards_frames_from_failed_pose(self):
         motion = Mock()
@@ -222,6 +258,25 @@ class SortTest(unittest.TestCase):
         release.assert_called_once_with(None)
         self.assertEqual(motion.feedback.at_rest.call_count, 4)
 
+    def test_large_cylinder_slows_through_release_only(self):
+        from moveit_msgs.msg import RobotTrajectory
+        from trajectory_msgs.msg import JointTrajectoryPoint
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        motion.feedback.at_rest.return_value = np.eye(4), None
+        tr = RobotTrajectory()
+        point = JointTrajectoryPoint()
+        point.time_from_start.nanosec = 650000000
+        tr.joint_trajectory.points = [point]
+        route = s.Route('test', [('step', np.eye(4), 0., tr)]*5, None, None, None, None)
+        with patch.object(s, 'wait_arrival'), patch.object(s, 'check_held'), patch('time.sleep'), \
+                patch.object(s, 'grip'), patch.object(s, 'check_closure'), \
+                patch.object(s, 'opening', return_value=100), patch.object(s, 'gripper_state', return_value=1):
+            s.deliver(route, motion, None, 75, spec=dict(shape='CYL', size_mm=[72, 110]))
+        times = [c.args[0].joint_trajectory.points[-1].time_from_start
+                 for c in motion.execute_checked.call_args_list]
+        self.assertEqual([t.sec*10**9+t.nanosec for t in times], [10**9]*4+[650000000])
+
     def test_release_only_after_verified_arrival(self):
         motion = Mock()
         motion.stop.is_set.return_value = False
@@ -242,16 +297,20 @@ class SortTest(unittest.TestCase):
 
 
 class BufferVisitTest(unittest.TestCase):
-    def prepare(self, code, *, blocked=False, cached=False, initial=False):
+    def prepare(self, code, *, blocked=False, cached=False, initial=False, zones=None):
         from project_run import Project
         job = Project.__new__(Project)
-        job.data = dict(count=0 if initial else 1, scans=[])
-        job.rows = []
+        job.solids = Mock(return_value=())
+        if zones is None:
+            zones = [] if initial else [s.BUFFER]
+        job.rows = [dict(zone=zone) for zone in zones]
+        job.data = dict(count=len(zones), scans=['previous'] if len(zones) >= 3 else [])
         job.configs = {s.BUFFER:{}}
         job.items = {1:dict(code=code)}
         job.preview,job.begin,job.verify_scene = Mock(),Mock(),Mock()
         empty = np.empty((0,3))
         scene = s.Area({},empty)
+        job.box_scene = Mock(return_value=scene)
         sorter = Mock(buffer=scene if cached else None,box_config={})
         sorter.motion.stop.is_set.return_value = False
         def plan(item,planner,zone,*args,**kw):
@@ -272,6 +331,14 @@ class BufferVisitTest(unittest.TestCase):
             self.assertEqual(visits, 0)
             self.assertTrue(plans)
             self.assertFalse(plans[0].kwargs.get('bypass'))
+
+    def test_only_box_deliveries_leave_buffer_empty_across_batches(self):
+        for n in (1, 2, 3, 6):
+            for code in ('unknown', 'F1', 'N1', 'H3'):
+                visits, plans = self.prepare(code, zones=[s.BOX]*n)
+                self.assertEqual(visits, 0)
+                self.assertTrue(plans)
+        self.assertEqual(self.prepare('unknown', zones=[s.BOX, s.BUFFER])[0], 1)
 
     def test_only_survey_when_needed(self):
         for code in ('N1','H3'):

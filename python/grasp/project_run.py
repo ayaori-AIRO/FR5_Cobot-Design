@@ -411,12 +411,12 @@ class Project:
     def deliver_checked(self, route, row, sorter, send, held):
         from sort_transfer import deliver, wrist_roof
         if not row.get('wrist_check'):
-            return deliver(route, sorter.motion, send, held)
+            return deliver(route, sorter.motion, send, held, spec=row)
 
         def inspect(goal):
             row['_verified'] = self.measure(row,sorter,self.data['inflight']['placement'],
                                            lambda: wrist_roof(sorter.wrist,sorter.motion,goal))
-        deliver(route, sorter.motion, send, held, inspect=inspect)
+        deliver(route, sorter.motion, send, held, inspect=inspect, spec=row)
 
     def measure(self, row, sorter, record, capture):
         def log_measurement(found, reason=None):
@@ -497,10 +497,12 @@ class Project:
         branches = ['H','N','F'] if extra else [item['code'][0]]
         from tilt_execute import recheck
 
-        initial_empty = (sorter.buffer is None and self.data['count'] == 0
-                         and not self.rows and not self.data['scans'])
-        if initial_empty:
-            print('최초 공급 | 빈 버퍼로 시작, 손목 촬영 생략', flush=True)
+        # START begins with an empty buffer. Box deliveries do not change it,
+        # including when the next supply batch creates a new sorter.
+        if (sorter.buffer is None and not self.data.get('inflight')
+                and self.data['count'] == len(self.rows)
+                and all(row.get('zone') == BOX for row in self.rows)):
+            print('버퍼 보관 기록 0개 | 손목 촬영 생략', flush=True)
             sorter.buffer = Area(self.configs[BUFFER], np.empty((0, 3)))
         routes = {}
         if sorter.buffer is None and not extra and branches[0] in ('H','N'):
@@ -571,7 +573,7 @@ class Project:
             self.preview(row)
             verify_grip(row,sorter,send,held)
             self.deliver_checked(route,row,sorter,send,held)
-            if initial_empty or row['zone']==BUFFER:
+            if row['zone'] == BUFFER:
                 sorter.buffer = None
             self.commit(row,sorter)
             sorter.entry = route.arrival
@@ -718,7 +720,7 @@ class Project:
                 self.deliver_checked(route,row,sorter,send,held)
                 return True
             execute_cycle(sorter.motion,send,legs,original['width'],sorter.start,sorter.front,
-                          validate,mode='버퍼 재파지',confirmed=True,dispatch=dispatch)
+                          validate,mode='버퍼 재파지',confirmed=True,dispatch=dispatch,spec=original)
             self.commit(row,sorter,replacing=original)
             source = None
             if early:

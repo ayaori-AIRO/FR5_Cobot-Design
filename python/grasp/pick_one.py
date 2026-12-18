@@ -1,5 +1,6 @@
 """Preview one or all AG95 pick, lift and replacement cycles."""
 import argparse
+from copy import deepcopy
 import json
 import time
 from threading import Thread
@@ -26,8 +27,39 @@ JAW = 'ag95_left_outer_knuckle_joint'
 STAGES = ('상공 접근', '수직 하강', '50 mm 상승', '제자리 복귀', '수직 후퇴')
 
 
-def load_batch(number=None, pick_all=False):
-    folder = latest()
+LARGE_CYLINDER_MM = 60.
+CYLINDER_SPEED = .65
+
+
+def scan_specs(folder):
+    path = folder/'reconstruction.json'
+    if not path.exists():
+        return {}
+    return {r['id']: r.get('spec') for r in json.loads(path.read_text())['objects']}
+
+
+def held_path(trajectory, spec):
+    """Stretch time only while carrying a large cylinder. Leave shared plans untouched."""
+    from packing import dimensions, SIZES
+    shape = (spec or {}).get('shape')
+    if shape != 'CYL' and not (shape in SIZES and shape.startswith('C')):
+        return trajectory
+    diameter = dimensions(spec)[0]
+    if diameter < LARGE_CYLINDER_MM:
+        return trajectory
+    print(f'원통형 Ø{diameter:.1f} mm | 파지 중 속도 {CYLINDER_SPEED:.0%}', flush=True)
+    slowed = deepcopy(trajectory)
+    for point in slowed.joint_trajectory.points:
+        duration = point.time_from_start
+        ns = duration.sec * 10**9 + duration.nanosec
+        duration.sec, duration.nanosec = divmod(round(ns / CYLINDER_SPEED), 10**9)
+        point.velocities = [v * CYLINDER_SPEED for v in point.velocities]
+        point.accelerations = [a * CYLINDER_SPEED**2 for a in point.accelerations]
+    return slowed
+
+
+def load_batch(number=None, pick_all=False, *, folder=None):
+    folder = folder or latest()
     config = json.loads((folder/'workspace.json').read_text())
     data = json.loads((folder/'grasp_points.json').read_text())
     require(data['frame'] == 'base_link', '파지 좌표계 오류')
@@ -383,7 +415,7 @@ def report_scene_mode(live_check):
         print('저장 스캔만 사용 | 물체 이동·새 장애물 자동 감지 없음. 배치가 바뀌면 취소하고 다시 스캔하세요.', flush=True)
 
 
-def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
+def run(node, feedback, scene, execute, pick_all=False, *, live_check=False, specs=None):
     config, clouds, front, front_pose, jobs = scene
     motion = Replay(node, feedback)
     report_scene_mode(live_check)
@@ -474,7 +506,8 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
 
             def move(index, held=None):
                 print(STAGES[index], flush=True)
-                follow(legs[index], targets[index], held)
+                tr = legs[index] if held is None else held_path(legs[index], (specs or {}).get(number))
+                follow(tr, targets[index], held)
 
             perform(move, send, width)
             go_front(legs[-1])
@@ -525,7 +558,8 @@ def main(argv=None, *, expected_folder=None, confirm=None, stop=None, project=No
         from hex_tilt_preview import review
         review(latest(), args.id, True)
         return
-    scene = load_batch(args.id, args.all)
+    folder = latest()
+    scene = load_batch(args.id, args.all, folder=folder)
     if args.offline:
         for number, _, targets in scene[-1]:
             poses = list(zip(STAGES, targets))
@@ -537,7 +571,8 @@ def main(argv=None, *, expected_folder=None, confirm=None, stop=None, project=No
     node = rclpy.create_node('ag95_pick_one')
     feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
     try:
-        run(node, feedback, scene, args.execute, args.all, live_check=args.live_check)
+        run(node, feedback, scene, args.execute, args.all, live_check=args.live_check,
+            specs=scan_specs(folder) if args.execute else None)
     finally:
         feedback.stop.set()
         node.destroy_node()

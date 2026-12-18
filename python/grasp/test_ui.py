@@ -104,17 +104,42 @@ class ConsoleTest(unittest.TestCase):
             w.refresh()
             self.assertEqual(pane.picture.toImage().pixelColor(168,243),img.pixelColor(168,243))
 
-    def test_project_supply_inline_once(self):
+    def test_start_checks_initial_supply_then_scans_without_prompt(self):
         w = self.window()
         with patch.object(w, 'state_path') as path, patch.object(ui, 'QMessageBox') as modal:
             path.exists.return_value = False
-            w.begin()
+            w.launch.click()
+            self.assertEqual(w.task, 'initial_supply')
             w.finished(0)
             self.assertIn('중량 0/5',w.totals.text())
-            w.clearance.click()
+
             self.assertEqual(w.task, 'scan')
-            self.assertTrue(w.clearance.isHidden())
+            self.assertFalse(w.awaiting_supply)
             self.assertFalse(modal.mock_calls)
+
+    def test_initial_supply_expired_or_failed_never_scans(self):
+        for code in (0, 1):
+            w = self.window()
+            with patch.object(w, 'state_path') as path:
+                path.exists.return_value = False
+                w.begin()
+                if not code:
+                    w.initial_deadline = ui.time.monotonic() - 1
+                w.finished(code)
+                self.assertIsNone(w.task)
+                self.assertFalse(w.project)
+
+    def test_single_start_control_after_supply(self):
+        w = self.window()
+        w.project = True
+        w.required = 3
+        w.start('supply', '3')
+        w.finished(0)
+        self.assertIn('이탈 확인', w.launch.text())
+        w.launch.click()
+        self.assertEqual(w.task, 'scan')
+        self.assertFalse(w.launch.isEnabled())
+        self.assertFalse(w.awaiting_supply)
 
     def test_supply_ack_and_stop(self):
         w=self.window()
@@ -125,9 +150,9 @@ class ConsoleTest(unittest.TestCase):
             w.finished(0)
             ask.assert_not_called()
         self.assertIsNone(w.task)
-        self.assertFalse(w.clearance.isHidden())
+        self.assertTrue(w.awaiting_supply)
         w.cancel()
-        self.assertTrue(w.clearance.isHidden())
+        self.assertFalse(w.awaiting_supply)
         self.assertFalse(w.project)
         w.project=True
         w.resume_at=ui.time.monotonic()+15

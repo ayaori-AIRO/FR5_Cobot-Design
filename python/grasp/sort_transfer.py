@@ -12,7 +12,7 @@ from scipy.spatial.transform import Rotation
 import bottom_label
 import loading_collision as collision
 from camera import DEPTH_FRAMES, median_depth
-from pick_one import (JAW, JOINTS, check_held, grip, gripper_state, opening,
+from pick_one import (held_path, JAW, JOINTS, check_held, grip, gripper_state, opening,
                       plan_leg, pose_check, require, wait_arrival)
 from scanning import FEEDBACK_TIMEOUT, execute_once, retry_read, stationary_pose
 from tilt_geometry import MARGIN, clearance, parts
@@ -41,8 +41,7 @@ def labels(folder, order):
     for row in rows:
         code = row['code']
         if code == bottom_label.UNLABELED:
-            require(not row.get('hits') and bottom_label.MIN_BARE_FRAMES <= row.get('bare_frames', 0)
-                    <= row.get('bottom_frames', 0), f"물체 {row['id']} 무라벨 검사 근거 부족")
+            require(not row.get('hits') and row.get('bottom_frames', 0) > 0, f"물체 {row['id']} 무라벨 검사 근거 부족")
         elif destination(code) != ORIGINAL:
             # Older scans may have accepted a single weak template match.
             hits = row.get('hits', [])
@@ -59,7 +58,32 @@ def options(code):
     return (BUFFER, BOX) if destination(code) == ORIGINAL else (destination(code),)
 
 
-def recover_floor(camera, depth, config, *, stacked=False, repick=False):
+class FloorMeasurementError(ValueError):
+    """Insufficient floor evidence in a single depth batch."""
+
+
+class LowBufferFloor(FloorMeasurementError):
+    def __init__(self, offset):
+        self.offset = offset
+        super().__init__(f'바닥 높이 불일치 | 기준면 대비 {offset*1000:+.2f} mm')
+
+
+def consistent_low_floor(mask, depth, delta, offset):
+    # Require broad support, including the far side of the wrist view.
+    y, x = np.nonzero(mask)
+    quadrants = (x >= np.median(x)).astype(int) + 2*(y >= np.median(y))
+    valid = (depth[mask] > 0) & (abs(delta) < .015)
+    for q in range(4):
+        region = quadrants == q
+        errors = delta[region & valid] - offset
+        if (len(errors) < max(20, .30*region.sum()) or abs(np.median(errors)) > .002
+                or np.mean(abs(errors) <= .004) < .75):
+            return False
+    return True
+
+
+def recover_floor(camera, depth, config, *, stacked=False, repick=False,
+                  wrist_buffer=False, previous_offset=None):
     """Keep raised points, missing depths and occluded floor cells unavailable."""
     require(config['camera'] == camera.signature, '목적지 카메라 보정 변경 | 영역 재등록 필요')
     plane = np.array(config['plane'])
@@ -71,11 +95,31 @@ def recover_floor(camera, depth, config, *, stacked=False, repick=False):
     pts = camera.origin + rays*depth[mask][:, None]
     delta = pts@normal-plane[2]
     clear = (depth[mask] > 0) & (abs(delta) < .010)
+    correction = 0.
     if stacked:
         require(np.mean(depth[mask]>0)>.55, '적재함 유효 깊이 부족')
     else:
-        require(clear.mean() > .30 and abs(np.median(delta[clear])) < .005,
-            '목적지 바닥 확인 실패 또는 잔여 공간 부족')
+        coverage = clear.sum() / max(1, clear.size)
+        if coverage <= .30:
+            valid = np.count_nonzero(depth[mask] > 0) / max(1, clear.size)
+            raise FloorMeasurementError(
+                f'바닥 관측 부족 | 바닥 {coverage:.2%} (30% 초과 필요), 유효 깊이 {valid:.2%}')
+        offset = float(np.median(delta[clear]))
+        if (wrist_buffer and -.008 <= offset <= -.005
+                and consistent_low_floor(mask, depth, delta, offset)):
+            if previous_offset is None or abs(previous_offset-offset) > .001:
+                raise LowBufferFloor(offset)
+            # Only raise measured points. Never lower targets or clear blocked rays.
+            correction = -offset
+            delta = delta + correction
+            clear &= abs(delta) < .010
+            if clear.mean() <= .30 or abs(np.median(delta[clear])) >= .005:
+                raise FloorMeasurementError('보정 후 바닥 관측 부족')
+            print(f'버퍼 바닥 2회 확인 | {previous_offset*1000:+.2f}, {offset*1000:+.2f} mm'
+                  f' | 이번 점군 Z +{correction*1000:.2f} mm 보정', flush=True)
+        elif not abs(offset) < .005:
+            raise FloorMeasurementError(
+                f'바닥 높이 불일치 | 기준면 대비 {offset*1000:+.2f} mm (절댓값 5 mm 미만 필요)')
     blocked = ~clear
     # Ignore only isolated invalid pixels surrounded by observed floor.
     image = np.zeros(depth.shape, np.uint8)
@@ -95,6 +139,7 @@ def recover_floor(camera, depth, config, *, stacked=False, repick=False):
     # A tall object can project outside the taped polygon even while its
     # footprint is inside it. Include elevated returns around the boundary.
     world = camera.origin + camera.rays*depth[..., None]
+    world[..., 2] += correction
     elevated = world[(depth > 0) & (world@normal-plane[2] > .010)]
     limits = ConvexHull(np.asarray(config['vertices_m'])[:, :2]).equations
     nearby = np.all(elevated[:, :2] @ limits[:, :2].T + limits[:, 2] <= .04, axis=1)
@@ -120,12 +165,13 @@ def read_depth(camera, motion, frames=None):
     return median_depth(depths)
 
 
-def observe(camera, config, motion, wrist=False, *, stacked=False, frames=None):
+def observe(camera, config, motion, wrist=False, *, stacked=False, frames=None, previous_offset=None):
     from buffer_area import check_pose, viewpoint
     depth = read_depth(camera, motion, frames)
     if wrist:
         check_pose(viewpoint(), motion.feedback.at_rest(camera.stamp_ns))
-    return recover_floor(camera, depth, config, stacked=stacked, repick=frames is not None)
+    return recover_floor(camera, depth, config, stacked=stacked, repick=frames is not None,
+                         wrist_buffer=wrist, previous_offset=previous_offset)
 
 
 @dataclass
@@ -521,7 +567,7 @@ def wrist_roof(camera, motion, goal):
     return retry_read(motion, capture, FEEDBACK_TIMEOUT)
 
 
-def deliver(route, motion, send, held, *, inspect=None):
+def deliver(route, motion, send, held, *, inspect=None, spec=None):
     """Follow the selected preview only. Never release on an unverified arrival."""
     for idx, (label, goal, _, trajectory) in enumerate(route.legs):
         def guard():
@@ -532,6 +578,8 @@ def deliver(route, motion, send, held, *, inspect=None):
                 require(opening(send) >= 98 and gripper_state(send) == 1, '배치 후 개방 확인 실패')
         guard()
         print(f'{route.name} | {label}', flush=True)
+        if idx <= route.release:
+            trajectory = held_path(trajectory, spec)
         execute_once(motion, trajectory, guard)
         time.sleep(.4)
         wait_arrival(motion, goal, guard)
@@ -549,14 +597,26 @@ def deliver(route, motion, send, held, *, inspect=None):
 
 
 def observe_buffer(wrist, saved, motion, frames):
+    previous_offset = None
     # The pose must match the new image, so discard the entire failed batch.
     def capture():
         batch = []
         options = {'frames': batch} if frames is not None else {}
+        if previous_offset is not None:
+            options["previous_offset"] = previous_offset
         points = observe(wrist, saved, motion, wrist=True, **options)
         return points, batch
 
-    points, batch = retry_read(motion, capture, FEEDBACK_TIMEOUT)
+    for attempt in range(2):
+        try:
+            points, batch = retry_read(motion, capture, FEEDBACK_TIMEOUT)
+            break
+        except FloorMeasurementError as exc:
+            if attempt or motion.stop.is_set():
+                raise FloorMeasurementError(f'버퍼 {exc}') from exc
+            if isinstance(exc, LowBufferFloor):
+                previous_offset = exc.offset
+            print(f'버퍼 {exc} | 같은 자세에서 새 깊이 {DEPTH_FRAMES}장 재측정', flush=True)
     if frames is not None:
         frames.extend(batch)
     return points
@@ -747,7 +807,7 @@ class Sorter:
                 start_pose = bottom_label.transfer_prefix(extra)[-1][1] if extra else legs[2][1]
                 verify_grip(dict(cargo,id=number,alignment=estimate,transfer_start=start_pose),
                             self,send,held)
-            deliver(route, self.motion, send, held)
+            deliver(route, self.motion, send, held, spec=cargo)
             self.entry = route.arrival if self.next_pick is not None else None
             self.reserved[name].append(route.placed)
             if name == BUFFER:

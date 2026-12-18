@@ -283,7 +283,7 @@ def review_copy(folder, output):
         render(Path(temp), output)
 
 
-def check_supply(count, control):
+def check_supply(count, control, *, initial=False):
     import scanning as sc
     from segmentation import segment
     sc.rclpy.init(args=[])
@@ -311,6 +311,8 @@ def check_supply(count, control):
                 _, objects = segment(camera,sc.median_depth(frames),config)
                 frames.clear()
                 print(f'작업대 공급 확인 {len(objects)}/{count}',flush=True)
+                if initial and len(objects) != count:
+                    raise ValueError(f'최초 공급 {len(objects)}/{count}개 · 수량과 작업자 이탈 확인 후 START를 다시 누르세요.')
                 seen = seen+1 if len(objects)==count else 0
                 if seen == 2:
                     return
@@ -329,8 +331,8 @@ def main(action, output, source):
     Thread(target=control.listen, daemon=True).start()
     if action in ('jaw_open', 'jaw_close'):
         return control_jaw(control, 100 if action == 'jaw_open' else 0)
-    if action == 'supply':
-        return check_supply(int(source),control)
+    if action in ('initial_supply', 'supply'):
+        return check_supply(int(source), control, initial=action == 'initial_supply')
     if action == 'simulate':
         from packing_sim import Simulation
         sim = Simulation(int(source))
