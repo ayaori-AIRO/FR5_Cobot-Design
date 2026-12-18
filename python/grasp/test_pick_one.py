@@ -21,6 +21,60 @@ class OccludedBoxTest(unittest.TestCase):
         return occluded_box_grasp(dict(self.spec,**values), points,
                                   np.asarray(obstacles).reshape(-1,3), np.zeros(3))
 
+    def test_shallow_pick_requires_measured_contacts_and_closure_gap(self):
+        from grasp_planning import candidate, face_grasps, pick_targets, SHALLOW_DEPTHS_MM
+        from types import SimpleNamespace
+        plane = np.zeros(3)
+        others = np.empty((0,3))
+        points = np.vstack((self.points, self.wall*[-1,1,1])) - [0,0,15.4]
+        self.assertIsNone(candidate(points, others, plane, 20))
+        self.assertIsNone(candidate(points, others, plane, 19))
+        self.assertIsNone(candidate(points, others, plane, 17))
+        self.assertIsNone(candidate(self.points-[0,0,15.4], others, plane, 18, [0], box_width=60))
+        spec = dict(shape='BOX', size_mm=[60,110,44.6], pose=0, yaw=0)
+        g = next(face_grasps(spec, points, others, plane, 19, depths=SHALLOW_DEPTHS_MM))
+        self.assertAlmostEqual(g['floor_gap_mm'], 26.6)
+        front = np.eye(4)
+        front[2,3] = .5
+        obj = SimpleNamespace(center=np.array(g['top_center_mm'])/1000)
+        def check(grasp):
+            return pick_targets(dict(id=1, grasp=grasp), dict(plane=plane),
+                                [obj], [points/1000], front)
+        self.assertAlmostEqual(check(g)[0], 60)
+        with self.assertRaisesRegex(ValueError, '개폐 중 바닥'):
+            check(dict(g, tip_center_mm=[0.,0.,25.6]))
+        with self.assertRaisesRegex(ValueError, '접촉점'):
+            check(dict(g, inferred_contact=1))
+        self.assertIsNotNone(candidate(points+[0,0,1], others, plane, 19, [0]))
+
+    def test_low_object_uses_measured_pad_extension(self):
+        from grasp_planning import candidate, closure_floor_mm, pick_targets
+        from types import SimpleNamespace
+        plane = np.zeros(3)
+        others = np.empty((0, 3))
+        points = np.vstack((self.roof, self.wall, self.wall*[-1,1,1])) - [0,0,21]
+        points = points[points[:, 2] >= 15]
+        def fit(cloud, depth=12):
+            return candidate(cloud, others, plane, depth, [0])
+        g = fit(points)
+        self.assertAlmostEqual(g['width_mm'], 60)
+        self.assertGreaterEqual(closure_floor_mm(g['tip_center_mm'], 0, plane), 10)
+        self.assertIsNone(fit(points, 13))
+        self.assertIsNone(fit(points+[0,0,10]))
+        self.assertIsNone(fit(points*[1.4,1,1]))
+        self.assertIsNone(fit(points[points[:,2] >= 27]))
+        missing = points[points[:,0] >= -29]
+        self.assertIsNone(fit(missing))
+        front = np.eye(4)
+        front[2,3] = .5
+        obj = SimpleNamespace(center=np.array(g['top_center_mm'])/1000)
+        def check(cloud):
+            return pick_targets(dict(id=1, grasp=g), dict(plane=plane),
+                                [obj], [cloud/1000], front)
+        self.assertAlmostEqual(check(points)[0], 60)
+        with self.assertRaisesRegex(ValueError, '실측 접촉'):
+            check(missing)
+
     def test_single_wall_either_side(self):
         for sign in (-1,1):
             g = self.grasp(self.points*[sign,1,1])
@@ -215,7 +269,7 @@ class ArrivalTest(unittest.TestCase):
         from pick_one import wait_arrival
         self.rest.side_effect = [self.moving, (np.eye(4), None)]
         wait_arrival(self.motion, np.eye(4), self.guard)
-        self.assertEqual(self.guard.call_count, 2)
+        self.assertEqual(self.guard.call_count, 3)
         self.assertEqual(self.rest.call_count, 2)
         self.motion.execute_checked.assert_not_called()
 

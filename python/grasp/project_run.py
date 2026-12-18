@@ -1,17 +1,87 @@
 """Physical batch bookkeeping. A move is counted only after placement."""
 import json
 from pathlib import Path
+from dataclasses import replace
+from loading_collision import Solid, check_camera_path
+from scipy.spatial import ConvexHull
 import cv2
 import numpy as np
 
-from packing import (BOX, BUFFER, ROOT, SIZES, batch, boundary, choices,
+from packing import (BOX, BUFFER, ROOT, has_geometry, batch, boundary, choices,
                      outline, priority, rotation, contacts, checked_stack, LEVEL_TOL)
 from pick_one import require
-from placement_pose import (carried, confirm_carry, height, mask, observe_item,
+from placement_pose import (PartialRoof, carried, confirm_carry, height, mask, observe_item,
                             validate_placement)
 
 
 RELEASE_GAP_MM = 1.5
+
+
+def rank_loading(plans, region, preferred):
+    """Keep supported stacks first. On the floor prefer flush corners, then edges."""
+    faces = ConvexHull(region).equations
+
+    def rank(plan):
+        distance = (np.linalg.norm(np.subtract(plan['center'], preferred['center']))
+                    if preferred else 0.)
+        edges = 0
+        offset = float("inf")
+        if not plan['z']:
+            gaps = -(outline(plan) @ faces[:, :2].T + faces[:, 2]).max(axis=0)
+            if gaps.min() >= -.001:
+                edges = np.count_nonzero(gaps <= 1.)
+                offset = round(float(sum(sorted(gaps)[:2])), 2)
+        return (not plan['z'], -edges, offset, distance, -plan['score'])
+    plans.sort(key=rank)
+
+
+def same_placement(a, b):
+    return (np.linalg.norm(np.subtract(a['center'], b['center'])) <= 3
+            and abs(a['top'] - b['top']) <= 3
+            and abs(a['yaw'] - b['yaw']) <= 5)
+
+
+def placement_pose(row):
+    """Object centre in base XY, roof height above the registered floor, yaw in degrees."""
+    x, y = row['center']
+    return dict(x_mm=float(x), y_mm=float(y), top_mm=float(row['top']), yaw_deg=float(row['yaw']))
+
+
+def pose_text(pose):
+    return (f"XY ({pose['x_mm']:.1f}, {pose['y_mm']:.1f}) mm · "
+            f"윗면 {pose['top_mm']:.1f} mm · 방향 {pose['yaw_deg']:.1f}°")
+
+
+def measure_box_roof(row, plane, previous, capture, on_partial=None):
+    """Retry only a partial roof. Each capture is a fresh 15-frame median."""
+    partials = []
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        points = capture()
+        try:
+            return observe_item(row, points, plane, previous)
+        except PartialRoof as error:
+            # Do not merge a moving object or extrapolate an unobserved surface.
+            if not all(same_placement(error.estimate, old.estimate) for old in partials):
+                partials.clear()
+            partials.append(error)
+            if on_partial:
+                on_partial(error.estimate, str(error))
+            reason = str(error)
+        if len(partials) > 1:
+            try:
+                merged = np.vstack([part.samples for part in partials])
+                found = observe_item(row, merged, plane, previous)
+                require(all(same_placement(found, part.estimate) for part in partials),
+                        '적재함 윗면 통합 실측 불일치')
+                print(f"적재함 #{row['id']} | 윗면 {len(partials)}회 통합 확인", flush=True)
+                return found
+            except PartialRoof as error:
+                reason = f'통합 {len(partials)}회 | {error}'
+        if attempt < attempts:
+            print(f"적재함 #{row['id']} | {reason} | 새 깊이 영상 재측정 {attempt}/{attempts-1}",
+                  flush=True)
+    raise ValueError(f'{reason} | {attempts}회 측정 후 중단')
 
 
 def measured_support(existing, candidate, region, points, levels):
@@ -40,12 +110,12 @@ def measured_support(existing, candidate, region, points, levels):
 
 def verify_grip(row, sorter, send, held):
     from pick_one import check_held
+    from scanning import stationary_pose
     motion = sorter.motion
-    require(not motion.stop.is_set(),'중단 요청')
-    check_held(send,held)
-    measured, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
-    confirm_carry(row,held,measured,np.array(row['transfer_start']))
-    check_held(send,held)
+    measured, _ = stationary_pose(motion, guard=lambda: check_held(send, held))
+    confirm_carry(row, held, measured, np.array(row['transfer_start']))
+    check_held(send, held)
+    require(not motion.stop.is_set(), '중단 요청')
 
 
 def rigid(item, candidate, source, dest, payload):
@@ -105,9 +175,7 @@ class Project:
         self.specs = {r['id']:r['spec'] for r in json.loads((self.folder/'reconstruction.json').read_text())['objects']}
         require(len(self.specs)==min(3,target-self.data['count']), '공급 수량 변경 | 다시 스캔하세요.')
         for number, spec in self.specs.items():
-            if spec['shape'] not in SIZES:
-                detail = f"후보 {spec['candidate']} · 오차 {spec['error']} · 점수 차이 {spec['separation']}" if 'candidate' in spec else '치수 후보 없음'
-                raise ValueError(f'물체 {number} 규격 미확인 | {detail} | 다시 스캔하세요.')
+            require(has_geometry(spec), f'물체 {number} 실측 형상 정보 부족 | 다시 스캔하세요.')
         self.configs = {zone:json.loads((ROOT/'config'/f'{key}_workspace.json').read_text())
                         for zone,key in ((BOX,'loading_box'),(BUFFER,'buffer'))}
         require(self.data.get('areas',self.configs)==self.configs,'영역 설정 변경 | 기존 작업과 대조 필요')
@@ -132,50 +200,74 @@ class Project:
     def in_zone(self,zone):
         return [p for p in self.rows if p['zone']==zone]
 
-    def candidates(self, item, zone, scene, plane, payload):
+    def solids(self, exclude=None):
+        return tuple(Solid(r, self.configs[r['zone']]['plane']) for r in self.rows
+                     if r['id'] != exclude)
+
+    def candidates(self, item, zone, scene, plane, payload, reject):
         region = boundary(scene.config)
-        plans = choices(item,region,self.in_zone(zone),buffer=zone==BUFFER,fixed=True,
-                        gap=12 if zone==BUFFER else 6)
-        preferred = self.preferred.get(item['id'])
-        if preferred and zone==BOX:
-            plans.sort(key=lambda p:(p['z']==0 and priority(item)==2,
-                                     np.linalg.norm(np.subtract(p['center'],preferred['center']))))
+        plans = choices(item,region,self.in_zone(zone),buffer=zone==BUFFER,fixed=True, reject=reject)
+        if zone == BOX:
+            rank_loading(plans, region, self.preferred.get(item['id']))
         points = scene.obstacles
         levels = height(points,scene.plane)
-        # Exclude missing depth, raised points and neighbouring columns.
+        # recover_floor projects unobserved rays onto the floor. These are
+        # unavailable support cells, not physical walls outside the footprint.
+        shadows = abs(levels) < 1e-6
+        def blocked(poly, gap):
+            if zone == BUFFER:
+                return '바닥 점유 또는 깊이 누락' if mask(points, poly, gap).any() else None
+            if mask(points[~shadows], poly, gap).any():
+                return '바닥 주변 실측 장애물'
+            if mask(points[shadows], poly).any():
+                return '접지 영역 내 깊이 누락 또는 가림'
+            return None
+
         tried = []
         for p in plans:
             xy = np.asarray(p['center'])
             poly = outline(p)
             if any(np.linalg.norm(xy-old)<(15 if zone==BUFFER else 5) and yaw==p['yaw'] for old,yaw in tried):
+                reject(p, '근접 후보 중복')
                 continue
             if not p['z']:
-                if mask(points,poly,12).any():
+                reason = blocked(poly,12)
+                if reason:
+                    reject(p, reason)
                     continue
             else:
                 if np.any((levels>p['z']+6) & mask(points,poly,8)):
+                    reject(p, '적재 높이 위 간섭')
                     continue
                 if not measured_support(self.in_zone(BOX),p,region,points,levels):
+                    reject(p, '실측 지지면 부족')
                     continue
             tried.append((xy,p['yaw']))
             period = 60 if item['shape'].startswith('HEX') and not item['pose'] else 180
             angles = p['yaw']+np.arange(0,360,period)
             ideal = item['yaw']+np.degrees(np.arctan2(*xy[::-1])-np.arctan2(*item['center'][::-1]))
             if item['shape'].startswith('C'):
-                angles = [ideal]
-            for angle in sorted(angles,key=lambda a:abs((a-ideal+180)%360-180)):
+                angles = ideal + np.array([0, 180, 90, -90, 45, -45, 135, -135])
+            else:
+                angles = sorted(angles,key=lambda a:abs((a-ideal+180)%360-180))
+            for angle in angles:
                 goal = dict(p,zone=zone,yaw=float(angle))
                 move = rigid(item,goal,plane,scene.plane,payload)
                 xyz = payload@move[:3,:3].T + move[:3,3]*1000
                 if zone==BUFFER and not mask(xyz,region,-3).all():
+                    reject(goal, '버퍼 경계 이탈')
                     continue
                 hull = cv2.convexHull(np.float32(xyz[:,:2])).reshape(-1,2)
-                if np.any(mask(points,hull,10) & ((levels>p['z']+6) if p['z'] else True)):
+                if not p['z'] and (reason := blocked(hull,10)):
+                    reject(goal, '이송 물체 외곽 | '+reason)
+                    continue
+                if p['z'] and np.any(mask(points,hull,10) & (levels>p['z']+6)):
+                    reject(goal, '이송 물체 외곽 간섭')
                     continue
                 yield move,goal
 
-    def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra):
-        from sort_transfer import build_route
+    def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra, *, bypass=False):
+        from sort_transfer import build_route, BufferSurveyNeeded, verify_pick_solids
         from bottom_label import transfer_prefix, verify
         from tilt_execute import recheck
         item, payload, alignment, estimate = carried(item,legs[1][1],payload)
@@ -185,23 +277,56 @@ class Project:
             recheck(legs,plane,payload,nearby)
             if extra:
                 verify(extra,legs[1][1],plane,payload,nearby)
-        error = '빈 공간 또는 지지면 부족'
-        for index,(move,goal) in enumerate(self.candidates(item,zone,scene,plane,payload)):
-            require(not sorter.motion.stop.is_set(),'중단 요청')
-            if index>=16:
-                break
-            try:
-                route = build_route(planner,zone,scene,plane,payload,others,sorter.start,sorter.front,
-                                    display,legs,extra,move)
-                row = annotated(goal,scene.config)
-                row.update(matrix=(move@alignment).tolist(),alignment=estimate,
-                           transfer_start=start_pose.tolist(),grasp=route.legs[route.release][1].tolist(),
-                           above=route.legs[route.release+1][1].tolist(),angle=legs[2][2],
-                           scan=item.get('scan',self.folder.name))
-                return route,row
-            except ValueError as exc:
-                error = str(exc)
-        raise ValueError(f'{zone} 배치 불가 | {error}')
+        solids = self.solids(exclude=item['id'])
+        verify_pick_solids(legs, extra, solids, payload, plane, np.vstack((others,scene.obstacles)))
+        log = self.folder / 'placement_candidates.jsonl'
+        print(f"물체 {item['id']} | {zone} 배치 후보 기록 {log}", flush=True)
+        with log.open('a', encoding='utf-8') as stream:
+            def record(candidate, reason, selected=False):
+                event = dict(id=int(item['id']), code=item['code'], zone=zone, bypass=bypass,
+                             center_mm=list(map(float, candidate['center'])),
+                             z_mm=float(candidate['z']), yaw_deg=float(candidate['yaw']),
+                             selected=selected, reason=reason)
+                stream.write(json.dumps(event, ensure_ascii=False) + '\n')
+
+            error = '빈 공간 또는 지지면 부족'
+            attempts = 0
+            for move,goal in self.candidates(item,zone,scene,plane,payload,record):
+                require(not sorter.motion.stop.is_set(),'중단 요청')
+                if attempts>=32:
+                    record(goal, "경로 탐색 32회 한도")
+                    break
+                try:
+                    region = None
+                    if bypass:
+                        region = np.vstack([boundary(self.configs[BUFFER]),
+                                            *(outline(r) for r in self.in_zone(BUFFER))])
+                    check_camera_path(move @ legs[0][1], move @ legs[1][1], solids)
+                    area = replace(scene, solids=solids, released=Solid(goal,scene.plane))
+                    attempts += 1
+                    route = build_route(planner,zone,area,plane,payload,others,sorter.start,sorter.front,
+                                        display,legs,extra,move,bypass=bypass,buffer_region=region,
+                                        next_pick=sorter.next_pick)
+                    if bypass:
+                        print('버퍼 우회 경로 확인 | 손목 촬영 생략',flush=True)
+                    row = annotated(goal,scene.config)
+                    row.update(matrix=(move@alignment).tolist(),alignment=estimate,
+                               transfer_start=start_pose.tolist(),grasp=route.legs[route.release][1].tolist(),
+                               above=route.legs[route.release+1][1].tolist(),angle=legs[2][2],
+                               scan=item.get('scan',self.folder.name))
+                    record(goal, "경로 선택", selected=True)
+                    return route,row
+                except BufferSurveyNeeded as exc:
+                    record(goal, str(exc))
+                    raise
+                except ValueError as exc:
+                    record(goal, str(exc))
+                    if sorter.motion.stop.is_set() or str(exc) in ("중단 요청","Stopped by operator"):
+                        raise
+                    error = str(exc)
+            if bypass:
+                raise BufferSurveyNeeded(error)
+            raise ValueError(f'{zone} 배치 불가 | {error}')
 
     def preview(self,row):
         self.emit(dict(self.data,next=[dict(row,pending=True)]))
@@ -211,29 +336,72 @@ class Project:
         self.data['inflight'] = dict(scan=self.folder.name,number=number)
         self.save()
 
+    def record_target(self, row):
+        """Persist only the dispatched route, never a speculative label branch."""
+        target = placement_pose(row)
+        record = dict(id=row['id'], zone=row['zone'], code=row['code'], target=target,
+                      measurements=[])
+        preferred = getattr(self, 'preferred', {}).get(row['id'])
+        if preferred and row['zone'] == BOX:
+            record['preferred'] = placement_pose(preferred)
+            print(f"적재함 #{row['id']} 최초 후보 | {pose_text(record['preferred'])}", flush=True)
+        self.data['inflight']['placement'] = record
+        self.save()
+        print(f"{row['zone']} #{row['id']} 최종 목표 | {pose_text(target)}", flush=True)
+
     def commit(self, row, sorter, replacing=None):
         from sort_transfer import observe
+        record = self.data['inflight'].get('placement')
         if row['zone']==BOX:
+            if record is None:
+                self.record_target(row)
+                record = self.data['inflight']['placement']
+
+            def log_measurement(found, reason=None):
+                pose = placement_pose(found)
+                delta = {key: value-record['target'][key] for key,value in pose.items()}
+                record['measurements'].append(dict(pose=pose, delta=delta, partial_reason=reason))
+                self.save()
+                status = '면적 부족 추정' if reason else '실측'
+                print(f"적재함 #{row['id']} {status} | {pose_text(pose)} | 목표 대비 "
+                      f"ΔX {delta['x_mm']:+.1f} · ΔY {delta['y_mm']:+.1f} · "
+                      f"Δ높이 {delta['top_mm']:+.1f} mm · Δ방향 {delta['yaw_deg']:+.1f}°", flush=True)
+
             config = sorter.box_config
             plane = np.asarray(config['plane'])
             previous = self.in_zone(BOX)
 
             def measure():
-                points = observe(sorter.box,config,sorter.motion,stacked=True)
-                found = observe_item(row,points,plane,previous)
-                print(f"적재함 #{row['id']} 실측 | 중심 차이 {found['shift_mm']:.1f} mm "
-                      f"· 회전 차이 {found['turn_deg']:+.1f}° · XY {np.round(found['center'],1)}",flush=True)
+                found = measure_box_roof(
+                    row, plane, previous, lambda: observe(sorter.box,config,sorter.motion,stacked=True),
+                    on_partial=log_measurement)
+                log_measurement(found)
                 validate_placement(found,previous,config)
                 return found
 
             actual = measure()
             if actual['shift_mm']>5 or abs(actual['turn_deg'])>5:
-                second = measure()
-                require(np.linalg.norm(np.subtract(actual['center'],second['center']))<=3
-                        and abs(actual['top']-second['top'])<=3
-                        and abs(actual['yaw']-second['yaw'])<=5,'적재함 연속 실측 불일치')
-                actual = second
+                # Compare consecutive observations, not the route target.
+                # Only the latest validated pose becomes the next planning input.
+                for attempt in range(2, 5):
+                    latest = measure()
+                    if same_placement(actual, latest):
+                        actual = latest
+                        break
+                    delta_xy = np.linalg.norm(np.subtract(latest['center'], actual['center']))
+                    diff = (f"중심 {delta_xy:.1f} mm · 높이 {abs(latest['top']-actual['top']):.1f} mm"
+                            f" · 방향 {abs(latest['yaw']-actual['yaw']):.1f}°")
+                    if attempt == 4:
+                        raise ValueError(f'적재함 연속 실측 불일치 | 4회 측정 | {diff}')
+                    print(f"적재함 #{row['id']} 연속 실측 차이 | {diff} | 재측정 {attempt+1}/4",
+                          flush=True)
+                    actual = latest
+                print(f"적재함 #{row['id']} 실측 위치 반영 | {pose_text(placement_pose(actual))}",
+                      flush=True)
+            record['actual'] = placement_pose(actual)
             row = annotated(actual,config)
+        if record is not None:
+            row = dict(row, placement=record)
         if replacing is not None:
             self.rows.remove(replacing)
         else:
@@ -249,51 +417,77 @@ class Project:
 
 
     def prepare(self, sorter, number, planner, send, plane, payload, others, display, legs, extra, width):
-        from sort_transfer import Area, observe, survey, deliver, approve
+        from sort_transfer import Area, observe, survey, deliver, approve, BufferSurveyNeeded
         item = self.items[number]
         require(bool(extra)==(priority(item)==0), '검사 경로와 라벨 불일치')
         branches = ['H','N','F'] if extra else [item['code'][0]]
-        if sorter.buffer is None:
-            sorter.buffer = survey(sorter.motion,sorter.pub,sorter.confirm,send,sorter.fixed,
-                                   sorter.config,sorter.wrist,sorter.start,sorter.front)
-        box = Area(sorter.box_config,observe(sorter.box,sorter.box_config,sorter.motion,stacked=True))
-        zones = {BOX:box,BUFFER:sorter.buffer}
-        for zone,scene in zones.items():
-            self.verify_scene(zone,scene)
         from tilt_execute import recheck
-        scene_points = np.vstack((others, box.obstacles, sorter.buffer.obstacles))
-        recheck(legs, plane, payload, scene_points)
-        if extra:
-            from bottom_label import verify
-            verify(extra, legs[1][1], plane, payload, scene_points)
+
+        def check_box():
+            box = Area(sorter.box_config,observe(sorter.box,sorter.box_config,sorter.motion,stacked=True))
+            self.verify_scene(BOX,box)
+            return box
+
+        initial_empty = (sorter.buffer is None and self.data['count'] == 0
+                         and not self.rows and not self.data['scans'])
+        if initial_empty:
+            print('최초 공급 | 빈 버퍼로 시작, 손목 촬영 생략', flush=True)
+            sorter.buffer = Area(self.configs[BUFFER], np.empty((0, 3)))
         routes = {}
-        for kind in branches:
-            if kind=='F':
-                targets = [BUFFER]
-            else:
-                targets = [BOX,BUFFER]
-            for zone in targets:
-                scene = zones[zone]
-                surrounding = np.vstack([others,zones[BOX if zone==BUFFER else BUFFER].obstacles])
-                try:
-                    if zone==BUFFER and BUFFER in routes:
-                        plan = routes[BUFFER]
-                    else:
-                        plan = self.plan(dict(item,code=kind),planner,zone,scene,plane,payload,
-                                         surrounding,sorter,display,legs,extra)
-                    routes[kind] = plan
-                    if zone==BUFFER:
-                        routes[BUFFER] = plan
-                    break
-                except ValueError as exc:
-                    if sorter.motion.stop.is_set() or zone==targets[-1]:
-                        raise
-                    print(f'적재함 보류 | {exc} | 버퍼 검토',flush=True)
-        if extra:
-            routes['?'] = routes[BUFFER]
+        if sorter.buffer is None and not extra and branches[0] in ('H','N'):
+            # No command is issued until the complete bypass is verified.
+            box = check_box()
+            recheck(legs,plane,payload,np.vstack((others,box.obstacles)))
+            try:
+                routes[branches[0]] = self.plan(item,planner,BOX,box,plane,payload,
+                                               others,sorter,display,legs,extra,bypass=True)
+            except BufferSurveyNeeded as exc:
+                if sorter.motion.stop.is_set():
+                    raise
+                print(f'버퍼 우회 불가 | {exc} | 촬영 후 기존 경로 검토',flush=True)
+
+        if not routes:
+            if sorter.buffer is None:
+                reason = '바닥 라벨 검사 후 분기' if extra else ('취급주의 배치' if branches[0]=='F' else '이송 경로 확인')
+                print(f'버퍼 촬영 | {reason}',flush=True)
+                sorter.buffer = survey(sorter.motion,sorter.pub,sorter.confirm,send,sorter.fixed,
+                                       sorter.config,sorter.wrist,sorter.start,sorter.front,
+                                       connection=(sorter,legs,display),solids=self.solids())
+            box = check_box()
+            self.verify_scene(BUFFER,sorter.buffer)
+            zones = {BOX:box,BUFFER:sorter.buffer}
+            scene_points = np.vstack((others, box.obstacles, sorter.buffer.obstacles))
+            recheck(legs, plane, payload, scene_points)
+            if extra:
+                from bottom_label import verify
+                verify(extra, legs[1][1], plane, payload, scene_points)
+            for kind in branches:
+                if kind=='F':
+                    targets = [BUFFER]
+                else:
+                    targets = [BOX,BUFFER]
+                for zone in targets:
+                    scene = zones[zone]
+                    surrounding = np.vstack([others,zones[BOX if zone==BUFFER else BUFFER].obstacles])
+                    try:
+                        if zone==BUFFER and BUFFER in routes:
+                            plan = routes[BUFFER]
+                        else:
+                            plan = self.plan(dict(item,code=kind),planner,zone,scene,plane,payload,
+                                             surrounding,sorter,display,legs,extra)
+                        routes[kind] = plan
+                        if zone==BUFFER:
+                            routes[BUFFER] = plan
+                        break
+                    except ValueError as exc:
+                        if sorter.motion.stop.is_set() or zone==targets[-1]:
+                            raise
+                        print(f'적재함 보류 | {exc} | 버퍼 검토',flush=True)
+            if extra:
+                routes['?'] = routes[BUFFER]
         for route,row in {id(r):r for r in routes.values()}.values():
             self.preview(row if extra else dict(row,code=item['code']))
-            sorter.pub.publish(route.display)
+            sorter.publish_route(route.display)
             approve(sorter.confirm,f"물체 {number} → {row['zone']} 경로 계획 완료")
         self.begin(number)
 
@@ -302,40 +496,55 @@ class Project:
             branch = code[0] if code not in ('unknown','conflict') else '?'
             route,row = routes[branch]
             row = dict(row,code=code,width=width)
+            self.record_target(row)
             self.preview(row)
             verify_grip(row,sorter,send,held)
             deliver(route,sorter.motion,send,held)
-            if row['zone']==BUFFER:
+            if initial_empty or row['zone']==BUFFER:
                 sorter.buffer = None
             self.commit(row,sorter)
+            sorter.entry = route.arrival
             return True
         return dispatch
 
     def verify_scene(self,zone,scene):
-        """An empty ledger must not silently adopt a previously occupied bin."""
+        """Verify recorded items without discarding obstacles used for routing."""
+        region = boundary(scene.config)
         pts = scene.obstacles
-        interior = pts[mask(pts, boundary(scene.config),-4) & (height(pts,scene.plane)>14)]
-        covered = np.zeros(len(interior),bool)
-        for item in self.in_zone(zone):
-            area_mask = mask(interior,outline(item),10)
-            require(np.count_nonzero(area_mask)>=25, f"{zone} #{item['id']} 실측 누락")
-            covered |= area_mask & (height(interior,scene.plane)<=item['top']+10)
-        require(np.count_nonzero(~covered)<20,f'{zone} 기록과 실측 불일치')
+        levels = height(pts,scene.plane)
+        inside = mask(pts,region,-4) & (levels>14)
+        pts, levels = pts[inside], levels[inside]
+        rows = self.in_zone(zone)
+        hidden = set()
+        for i in sorted(range(len(rows)),key=lambda j:rows[j]['z'],reverse=True):
+            item = rows[i]
+            above = levels>item['z']+10
+            visible = mask(pts,outline(item),10) & above & (levels<=item['top']+10)
+            if np.count_nonzero(visible)<25:
+                require(i in hidden, f"{zone} #{item['id']} 실측 누락")
+                print(f"{zone} #{item['id']} | 상단 물체에 가려짐, 기존 배치 기록 유지",flush=True)
+            if item['z']:
+                # Require depth evidence above a recorded contact patch.
+                for lower,part in contacts(rows,i,region).items():
+                    if np.count_nonzero(mask(pts[above],part))>=25:
+                        hidden.add(lower)
 
     def unload(self, sorter, planner, send, other_points, early=False):
         from sort_transfer import Area, observe, survey, deliver, approve
         from tilt_rviz import path, check_closure
         from tilt_execute import execute_cycle, recheck
         import open3d as o3d
+        source = None
         for original in sorted(self.in_zone(BUFFER),key=priority):
             if early and not original['code'].startswith('F'):
                 continue
-            frames = []
             needs_label = not priority(original)
-            source = survey(sorter.motion,sorter.pub,sorter.confirm,send,sorter.fixed,
-                            sorter.config,sorter.wrist,sorter.start,sorter.front,frames=frames)
-            self.verify_scene(BUFFER,source)
-            sorter.buffer = None
+            if source is None:
+                frames = []
+                source = survey(sorter.motion,sorter.pub,sorter.confirm,send,sorter.fixed,
+                                sorter.config,sorter.wrist,sorter.start,sorter.front,frames=frames,solids=self.solids())
+                self.verify_scene(BUFFER,source)
+                sorter.buffer = None
             if needs_label:
                 original['code'] = buffer_label(original,frames,sorter.wrist,source.plane)
                 self.save()
@@ -387,6 +596,7 @@ class Project:
             sorter.pub.publish(route.display)
             approve(sorter.confirm,f"버퍼 #{row['id']} 적재 경로 확인")
             self.begin(original['id'])
+            self.record_target(row)
             def dispatch(held):
                 verify_grip(row,sorter,send,held)
                 deliver(route,sorter.motion,send,held)
@@ -394,6 +604,7 @@ class Project:
             execute_cycle(sorter.motion,send,legs,original['width'],sorter.start,sorter.front,
                           validate,mode='버퍼 재파지',confirmed=True,dispatch=dispatch)
             self.commit(row,sorter,replacing=original)
+            source = None
             if early:
                 return True
         return False

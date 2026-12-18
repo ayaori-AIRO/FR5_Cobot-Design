@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -31,10 +31,10 @@ class BottomTest(TestCase):
         self.camera.stamp_ns = after_ns
         return np.zeros((120,120,3), np.uint8), np.full((120,120), self.depth)
 
-    def inspect(self, frames):
+    def inspect(self, frames, **options):
         model = Mock()
         model.detect.side_effect = frames
-        return bottom.inspect(self.motion, self.camera, model, self.config, self.face, Mock())
+        return bottom.inspect(self.motion, self.camera, model, self.config, self.face, Mock(), **options)
 
     def test_only_unidentified_and_persist_evidence(self):
         with TemporaryDirectory() as tmp:
@@ -50,6 +50,28 @@ class BottomTest(TestCase):
             self.assertEqual(saved[1]['hits'][0]['detected_frames'], 8)
             self.assertTrue(saved[1]['hits'][0]['bottom'])
             self.assertFalse(bottom.pending(folder, [1,2,3]))
+
+    def test_bare_face_only_becomes_normal_after_inspection(self):
+        import sort_transfer as sort
+        from packing import priority
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            path = folder/'labels.json'
+            path.write_text(json.dumps(dict(objects=[dict(id=1, code='unknown', hits=[])])))
+            self.assertEqual(bottom.pending(folder, [1]), {1})
+            result = self.inspect([[]]*8)
+            self.assertEqual(result['code'], 'N0')
+            self.assertEqual(result['bare_frames'], 8)
+            bottom.record(folder, 1, result)
+            self.assertEqual(sort.labels(folder, [1]), ([1], {1:'N0'}))
+            self.assertEqual(sort.destination('N0'), sort.BOX)
+            self.assertEqual(priority(result), priority(dict(code='N1')))
+            self.assertFalse(bottom.pending(folder, [1]))
+
+    def test_conflict_and_missing_face_never_become_normal(self):
+        self.assertEqual(self.inspect([[]]*8, allow_unlabeled=False)['code'], 'unknown')
+        self.depth = 0.
+        self.assertEqual(self.inspect([[]]*8)['code'], 'unknown')
 
     def test_background_and_neighbor_rejected(self):
         self.depth = .65
@@ -71,3 +93,41 @@ class BottomTest(TestCase):
     def test_out_of_frame(self):
         with self.assertRaisesRegex(ValueError, '시야 밖'):
             bottom.projected(self.face + [100., 0., 0.], self.config['camera'])
+
+
+class TurnClearanceTest(TestCase):
+    def test_stack_columns_and_corner_distance(self):
+        box = np.array([[0., 0., 160.], [50., 60., 200.]])
+        gap = bottom.turn_gap_mm
+        self.assertEqual(gap(box, np.empty((0, 3))), np.inf)
+        self.assertEqual(gap(box, np.array([[20, 40, 147]])), 13)
+        self.assertEqual(gap(box, np.array([[55, 72, 171]])), 13)
+        self.assertEqual(gap(box, np.array([[20, 40, 300]])), 0)
+        self.assertEqual(gap(box, np.array([[53, 64, 148]])), 13)
+
+    def test_turn_checks_intermediate_pose_and_return(self):
+        from types import SimpleNamespace as Obj
+        def leg(name, *xs):
+            jt = Obj(joint_names=bottom.JOINTS,
+                     points=[Obj(positions=[x, 0, 0, 0, 0, 0]) for x in xs])
+            return name, None, .3, Obj(joint_trajectory=jt, multi_dof_joint_trajectory=Obj(points=[]))
+
+        def pose(q):
+            p = np.eye(4)
+            p[:3, 3] = [q[0]*5, 0, .16]
+            return p
+
+        load = np.array([[0.,0.,40.], [0.,20.,40.], [20.,20.,40.], [20.,0.,40.]])
+        route = [leg('상승', 0), leg('제시', 0, .032), leg('복원', .032, 0), leg('하강', 0)]
+        def check(x, z):
+            obstacles = np.array([[500., 500., 300.], [x, 10., z]])
+            bottom.verify(route, np.eye(4), np.zeros(3), load, obstacles)
+
+        with patch.object(bottom, 'flange', side_effect=pose), patch.object(
+                bottom, 'clearance', return_value=(100., 100.)):
+            check(90., 147.)
+            with self.assertRaisesRegex(ValueError, '제시.*12.00 mm'):
+                check(90., 148.)
+            route[2] = leg('복원', .032, .048, 0)
+            with self.assertRaisesRegex(ValueError, '복원'):
+                check(250., 180.)

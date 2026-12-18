@@ -15,7 +15,8 @@ from scipy.spatial.transform import Rotation
 from scipy.spatial import cKDTree
 
 from camera import Camera, DEPTH_FRAMES, median_depth
-from scanning import TRAVEL_SCALING, TRAVEL_ACCELERATION, FlangeFeedback, JOINTS, Replay, workspace
+from scanning import TRAVEL_SCALING, TRAVEL_ACCELERATION, FlangeFeedback, JOINTS, ScanReplay as Replay, workspace
+from scanning import FEEDBACK_TIMEOUT, execute_once, stationary_pose
 from reconstruction import latest, load_shapes, read_view, saved_obstacles
 from grasp_planning import (pick_targets, MIN_NEIGHBOR_MM, OPEN_TIP_M,
                             require, sweep_clearance_mm)
@@ -297,17 +298,20 @@ HANDLING_PROFILE = (.10, .12, .100)
 TRANSIT_PROFILE = (TRAVEL_SCALING, TRAVEL_ACCELERATION, .150)
 
 
-def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False, bottom=False):
+def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False, bottom=False, via=None):
     require(not (transit and bottom), '상공 이동과 바닥면 검사 속도 중복 지정')
     profile = TRANSIT_PROFILE if transit else HANDLING_PROFILE
     scaling, acceleration, linear_limit = BOTTOM_PROFILE if bottom else profile
     joint_limit = 3.15 * scaling
-    waypoint = Pose()
-    v, q = waypoint.position, waypoint.orientation
-    v.x, v.y, v.z = (target[:3, 3] - .100*target[:3, 2]).tolist()
-    q.x, q.y, q.z, q.w = Rotation.from_matrix(target[:3, :3]).as_quat().tolist()
+    waypoints = []
+    for pose in ([target] if via is None else [via, target]):
+        waypoint = Pose()
+        v, q = waypoint.position, waypoint.orientation
+        v.x, v.y, v.z = (pose[:3, 3] - .100*pose[:3, 2]).tolist()
+        q.x, q.y, q.z, q.w = Rotation.from_matrix(pose[:3, :3]).as_quat().tolist()
+        waypoints.append(waypoint)
     req = GetCartesianPath.Request(group_name='fairino5_v6_group', link_name='wrist3_link',
-                                   waypoints=[waypoint], max_step=.003, avoid_collisions=True,
+                                   waypoints=waypoints, max_step=.003, avoid_collisions=True,
                                    jump_threshold=3., max_velocity_scaling_factor=scaling,
                                    max_acceleration_scaling_factor=acceleration)
     req.header.frame_id = 'base_link'
@@ -334,25 +338,9 @@ def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False
     return reply.solution, path[-1]
 
 
-def wait_arrival(motion, target, held_check=None, timeout=3.):
-    """Retry only the stationary measurement, never the trajectory or jaw command."""
-    deadline = time.monotonic()+timeout
-    while True:
-        require(not motion.stop.is_set(), '중단 요청')
-        if held_check:
-            held_check()
-        try:
-            pose, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
-        except ValueError as error:
-            if str(error) != 'Flange moving: wait until stationary':
-                raise
-            if time.monotonic() >= deadline:
-                raise ValueError('도착 후 정지 확인 시간 초과. 추가 이동 중지') from error
-            time.sleep(.1)
-            continue
-        require(time.monotonic() <= deadline, '정지 확인 시간 초과')
-        pose_check(pose, target)
-        return
+def wait_arrival(motion, target, held_check=None, timeout=FEEDBACK_TIMEOUT):
+    pose, _ = stationary_pose(motion, guard=held_check, timeout=timeout, settling=True)
+    pose_check(pose, target)
 
 
 def perform(move, send, width, *, dispatch=None):
@@ -413,7 +401,7 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
     def at_front(completed=()):
         require(np.max(abs(motion.measured()-front)) < .01, '스캔 정면 자세에서 시작하세요.')
         require(opening(send) >= 98, 'AG95 완전 열림 필요')
-        pose_check(feedback.at_rest(node.get_clock().now().nanoseconds)[0], front_pose)
+        pose_check(stationary_pose(motion)[0], front_pose)
         if live_check:
             pending = [(number, targets[0], targets[1]) for number, _, targets in jobs
                        if number not in completed]
@@ -426,7 +414,7 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
         time.sleep(.8)
         joints = motion.measured()
         prev = fk_pose(motion, fk, joints)
-        pose_check(feedback.at_rest(node.get_clock().now().nanoseconds)[0], prev)
+        pose_check(stationary_pose(motion)[0], prev)
         if pick_all and not execute and np.max(abs(joints-front)) >= .01:
             print('저장된 정면 자세 기준 미리보기 전용')
             joints = front.copy()
@@ -470,9 +458,9 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
                 '실행 취소')
 
         def follow(tr, target, held=None):
-            motion.execute_checked(tr)
-            time.sleep(.4)
             guard = None if held is None else lambda: check_held(send, held)
+            execute_once(motion, tr, guard)
+            time.sleep(.4)
             wait_arrival(motion, target, guard)
 
         def go_front(tr):
@@ -547,7 +535,7 @@ def main(argv=None, *, expected_folder=None, confirm=None, stop=None, project=No
         return
     rclpy.init()
     node = rclpy.create_node('ag95_pick_one')
-    feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
+    feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
     try:
         run(node, feedback, scene, args.execute, args.all, live_check=args.live_check)
     finally:

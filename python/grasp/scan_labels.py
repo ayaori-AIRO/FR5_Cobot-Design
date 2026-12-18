@@ -169,6 +169,8 @@ def save_labels(folder, frames, clouds):
                     if (row['code'] == 'unknown' and 'bottom_frames' in saved
                             and row['id'] == saved['id']
                             and np.linalg.norm(np.asarray(row['anchor'])-saved['anchor']) < .005):
+                        if 'bare_frames' in saved:
+                            row['bare_frames'] = saved['bare_frames']
                         for key in ('code', 'hits', 'bottom_frames'):
                             row[key] = saved[key]
             except (ValueError, KeyError, TypeError):

@@ -1,0 +1,116 @@
+"""Zero-padding convex collision models in base millimetres."""
+from functools import lru_cache
+from itertools import product
+from xml.etree import ElementTree
+
+import numpy as np
+from scipy.spatial import ConvexHull, cKDTree
+from scipy.spatial.transform import Rotation
+
+from packing import ROOT, outline
+
+
+@lru_cache(maxsize=1)
+def wrist_camera():
+    """D435i URDF collision box relative to fairino_flange, via bottom screw."""
+    path = ROOT.parents[1]/'src/frcobot_ros2/fairino5_v6_moveit2_config/config/fairino5_v6_robot.urdf.xacro'
+    node = ElementTree.parse(path).find(".//{*}sensor_d435i[@name='wrist']")
+    if node is None or node.get('parent') != 'fairino_flange':
+        raise ValueError('손목 카메라 장착 좌표 확인 필요')
+    origin = node.find('origin')
+    xyz, rpy = (np.fromstring(origin.attrib[k], sep=' ') for k in ('xyz','rpy'))
+    # realsense2_description/_d435.urdf.xacro, depth frame offset cancels in Y.
+    corners = np.array(list(product((-1,1), repeat=3))) * [12.525,45.,12.5]
+    return Rotation.from_euler('xyz', rpy).apply(corners+[14.9-.1-4.2,0.,12.5])+1000*xyz
+
+
+class Solid:
+    def __init__(self, row, plane):
+        self.number = row['id']
+        # A lying hex has a narrower roof and foot, with full width at mid-height.
+        levels = [(0., False), (1., False)]
+        if row['shape'].startswith('HEX') and row['pose']:
+            levels = [(0., True), (.5, False), (1., True)]
+        layers = []
+        for t, contact in levels:
+            xy = outline(row, contact).astype(float)
+            z = xy @ plane[:2] + plane[2]*1000 + (1-t)*row['z'] + t*row['top']
+            layers.append(np.column_stack((xy,z)))
+        self.xyz = np.vstack(layers)
+        self.lo, self.hi = self.xyz.min(0), self.xyz.max(0)
+        self.faces = ConvexHull(self.xyz).equations
+
+    def intersects(self, vertices):
+        # Strict penetration. Coincident support faces are permitted.
+        if np.any(vertices.max(0) <= self.lo) or np.any(vertices.min(0) >= self.hi):
+            return False
+        if np.any((vertices @ self.faces[:,:3].T + self.faces[:,3]).min(0) >= 0):
+            return False
+        # The origin is inside the Minkowski difference iff the solids overlap.
+        diff = (vertices[:,None,:]-self.xyz).reshape(-1,3)
+        return ConvexHull(diff).equations[:,3].max() < -1e-8
+
+
+@lru_cache(maxsize=1)
+def camera_faces():
+    return ConvexHull(wrist_camera()).equations
+
+
+def camera_tree(points):
+    return cKDTree(points) if len(points) else None
+
+
+def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None, previous=None):
+    rot, trans = pose[:3,:3], pose[:3,3]*1000
+    camera = wrist_camera() @ rot.T + trans
+    if tree is not None:
+        center = camera.mean(0)
+        ids = tree.query_ball_point(center, np.linalg.norm(camera[0]-center))
+        if ids:
+            local = (tree.data[ids]-trans) @ rot
+            faces = camera_faces()
+            if np.any(np.all(local @ faces[:,:3].T + faces[:,3] < 0, axis=1)):
+                raise ValueError(f'{label} 손목 카메라와 관측 점군 간섭')
+    if previous is not None:
+        camera = np.vstack((camera, wrist_camera() @ previous[:3,:3].T + previous[:3,3]*1000))
+    for obj in solids:
+        if obj.intersects(camera):
+            raise ValueError(f'{label} 손목 카메라와 적재물 #{obj.number} 간섭')
+    if released is not None and released.intersects(camera):
+        raise ValueError(f'{label} 손목 카메라와 배치 물체 간섭')
+    if not solids:
+        return
+    vertices, slices = pieces
+    tool = vertices @ rot.T + trans
+    lo, hi = tool.min(0), tool.max(0)
+    for obj in solids:
+        if load is not None and obj.intersects(load):
+            raise ValueError(f'{label} 이송 물체와 적재물 #{obj.number} 간섭')
+        if np.any(hi <= obj.lo) or np.any(lo >= obj.hi):
+            continue
+        if any(obj.intersects(tool[s]) for s in slices):
+            raise ValueError(f'{label} 그리퍼와 적재물 #{obj.number} 간섭')
+
+
+def tool_model(parts):
+    pieces = list(parts)
+    ends = np.cumsum([0]+[len(p) for p in pieces])
+    return np.vstack(pieces), [slice(a,b) for a,b in zip(ends,ends[1:])]
+
+
+def check_opening(label, pose, solids):
+    from tilt_geometry import parts
+    if solids:
+        for q in np.linspace(0., .93, 95):
+            check_pose(label, pose, solids, tool_model(parts(q)))
+
+
+def check_camera_path(above, drop, solids):
+    """Reject a blocked straight descent before requesting an IK plan."""
+    if not solids:
+        return
+    box = wrist_camera() @ drop[:3,:3].T + drop[:3,3]*1000
+    swept = np.vstack((box, box + (above[:3,3]-drop[:3,3])*1000))
+    for obj in solids:
+        if obj.intersects(swept):
+            raise ValueError(f'배치 하강 손목 카메라와 적재물 #{obj.number} 간섭')

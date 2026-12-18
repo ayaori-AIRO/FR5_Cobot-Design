@@ -289,3 +289,119 @@ class OverheadBoxTest(unittest.TestCase):
             self.assertEqual(check(points,**changes)['shape'],'unknown')
         for face in (points[x<20],points[(x<20)|(y<40)],points*[1,1.2,1]):
             self.assertEqual(check(face)['shape'],'unknown')
+
+
+class MeasuredGeometryTest(unittest.TestCase):
+    def test_custom_boxes_keep_individual_dimensions_without_catalogue(self):
+        from packing import measure, volume
+        from placement_pose import grasp_alignment
+        region = np.float32([[-100,-100],[100,-100],[100,100],[-100,100]])
+        with patch.dict(SIZES,clear=True):
+            rows = []
+            for w,d,h in [(49,123,53),(57,96,38)]:
+                x,y = np.mgrid[0:w+1,0:d+1].reshape(2,-1)
+                points = np.column_stack((x,y,np.full_like(x,h)))
+                spec = measure(points,np.zeros(3))
+                self.assertEqual(spec['shape'],'BOX')
+                rows.append(dict(spec,code='H1'))
+            for item in json.loads(json.dumps(rows)):
+                w,d,h = item['size_mm']
+                self.assertAlmostEqual(volume(item),w*d*h)
+                self.assertAlmostEqual(grasp_alignment(item,np.eye(4))[1],w)
+                plan = choices(item,region,[])[0]
+                self.assertEqual(plan['top'],h)
+                self.assertAlmostEqual(np.ptp(outline(plan),axis=0).min(),w,places=4)
+            self.assertNotEqual(rows[0]['size_mm'],rows[1]['size_mm'])
+
+    def test_trimmed_square_walls_and_round_walls(self):
+        from packing import measure
+        a = np.linspace(0, 2*np.pi, 720, endpoint=False)
+        rays = np.column_stack((np.cos(a), np.sin(a)))
+        for shape, r in [('BOX', np.minimum(1.16, 1/abs(rays).max(axis=1))),
+                         ('CYL', np.ones_like(a))]:
+            xy = (33*r[:,None]*rays) @ rotation(27)
+            pts = np.vstack([np.column_stack((xy, np.full(len(a), h)))
+                             for h in range(0, 71, 5)])
+            self.assertEqual(measure(pts, np.zeros(3))['shape'], shape)
+
+    def test_curved_and_hex_profiles(self):
+        from packing import measure, volume
+        angles = np.linspace(0,2*np.pi,720,endpoint=False)
+        for key,radius in [('CYL',np.full_like(angles,33.5)),
+                           ('HEX',35/np.cos((angles%(np.pi/3))-np.pi/6))]:
+            pts = np.column_stack((radius*np.cos(angles),radius*np.sin(angles),
+                                   np.full_like(angles,83.)))
+            spec = measure(pts,np.zeros(3))
+            self.assertEqual(spec['shape'],key)
+            self.assertAlmostEqual(spec['size_mm'][0],67 if key=='CYL' else 70,delta=1)
+            self.assertGreater(volume(spec),0)
+
+    def test_lying_hex_contact_and_invalid_cloud(self):
+        from packing import measure, has_geometry
+        with patch('tilt_geometry.section',return_value=(30,57.,99.,None,np.zeros(2))):
+            spec = measure(np.ones((200,3)),np.zeros(3))
+        self.assertEqual(spec['pose'],1)
+        self.assertEqual(orientations(spec)[1][0],99)
+        full = footprint(spec,1)
+        np.testing.assert_allclose(footprint(spec,1,True),full*[1,.5])
+        self.assertFalse(has_geometry(dict(spec,size_mm=[-1,99])))
+        with self.assertRaises(ValueError):
+            measure(np.full((200,3),np.nan),np.zeros(3))
+
+
+class LoadingEdgeTest(unittest.TestCase):
+    def test_measured_heavy_touches_two_calibrated_edges(self):
+        from packing import checked_stack
+        zone = region(BOX)
+        item = dict(unit('BOX','H3'), size_mm=[63.015,66.662,75.14])
+        for corners in (zone,zone[::-1].copy()):
+            plan = choices(item,corners,[],fixed=True)[0]
+            self.assertEqual(plan['z'],0)
+            checked_stack([plan],corners)
+            gaps = []
+            for a,b in zip(corners,np.roll(corners,-1,axis=0)):
+                edge = b-a
+                n = np.array([-edge[1],edge[0]])/np.linalg.norm(edge)
+                gaps.append(np.min(abs((outline(plan)-a)@n)))
+            np.testing.assert_allclose(sorted(gaps)[:2],[0,0],atol=.001)
+
+    def test_corner_beats_interior_and_failed_route_is_logged(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from sort_transfer import Area
+        item = unit('B4', 'H3')
+        config = dict(plane=[0.,0.,0.], vertices_m=[[x,y,0.] for x,y in
+                      [(-.1,-.1),(.1,-.1),(.1,.1),(-.1,.1)]])
+        empty = np.empty((0,3))
+        scene = Area(config, empty)
+        job = Project.__new__(Project)
+        job.rows = []
+        job.preferred = {1: dict(center=[0.,0.])}
+        sorter = Mock()
+        sorter.motion.stop.is_set.return_value = False
+        legs = [('test', np.eye(4), 0)]*3
+        route = SimpleNamespace(legs=legs, release=0)
+        payload = np.column_stack((outline(item), np.full(4, 70.)))
+        with tempfile.TemporaryDirectory() as folder, patch('project_run.carried',
+                return_value=(item,payload,np.eye(4),dict(turn=0))), patch(
+                'sort_transfer.build_route',side_effect=[ValueError('경로 간섭'),route]):
+            job.folder = Path(folder)
+            job.plan(item,None,BOX,scene,scene.plane,payload,empty,sorter,None,legs,[])
+            events = [json.loads(line) for line in
+                      (job.folder/'placement_candidates.jsonl').read_text().splitlines()]
+            self.assertEqual(events[0]['reason'], '경로 간섭')
+            self.assertTrue(events[-1]['selected'])
+            for event in events:
+                np.testing.assert_allclose(abs(np.array(event['center_mm'])), [67,67], atol=.001)
+
+    def test_loading_allows_touch_without_overlap_and_preserves_buffer_gap(self):
+        zone = StabilityTest.region
+        item = unit('B4','H3')
+        first = choices(item,zone,[],fixed=True)[0]
+        others = choices(item,zone,[first],fixed=True)
+        self.assertTrue(others)
+        distances = [max(abs(np.subtract(p['center'],first['center']))) for p in others]
+        self.assertAlmostEqual(min(distances),66,places=3)
+        self.assertTrue(all(d >= 66-1e-4 for d in distances))
+        buffer = choices(item,zone,[],fixed=True,buffer=True)[0]
+        self.assertAlmostEqual(100-np.max(abs(outline(buffer))),14,places=3)

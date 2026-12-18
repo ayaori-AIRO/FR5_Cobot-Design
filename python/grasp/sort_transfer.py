@@ -10,9 +10,11 @@ from scipy.spatial import ConvexHull, cKDTree
 from scipy.spatial.transform import Rotation
 
 import bottom_label
+import loading_collision as collision
 from camera import DEPTH_FRAMES, median_depth
 from pick_one import (JAW, JOINTS, check_held, grip, gripper_state, opening,
                       plan_leg, pose_check, require, wait_arrival)
+from scanning import FEEDBACK_TIMEOUT, execute_once, retry_read, stationary_pose
 from tilt_geometry import MARGIN, clearance, parts
 from tilt_rviz import animate_jaw, check_closure, flange
 
@@ -22,6 +24,8 @@ ORIGINAL = '원래 자리'
 
 
 def destination(code):
+    if code == bottom_label.UNLABELED:
+        return BOX
     if code in ('unknown', 'conflict'):
         return ORIGINAL
     require(isinstance(code, str) and len(code) == 2 and code[0] in 'FNH'
@@ -36,7 +40,10 @@ def labels(folder, order):
     codes = {}
     for row in rows:
         code = row['code']
-        if destination(code) != ORIGINAL:
+        if code == bottom_label.UNLABELED:
+            require(not row.get('hits') and bottom_label.MIN_BARE_FRAMES <= row.get('bare_frames', 0)
+                    <= row.get('bottom_frames', 0), f"물체 {row['id']} 무라벨 검사 근거 부족")
+        elif destination(code) != ORIGINAL:
             # Older scans may have accepted a single weak template match.
             hits = row.get('hits', [])
             if not hits or any(h['code'] != code for h in hits) or not any(
@@ -115,6 +122,8 @@ def observe(camera, config, motion, wrist=False, *, stacked=False, frames=None):
 class Area:
     config: dict
     obstacles: np.ndarray
+    solids: tuple = ()
+    released: object = None
 
     @property
     def plane(self):
@@ -133,9 +142,9 @@ def placements(payload, plane, area, *, loading=False, cargo=None):
     """Try well separated positions, retaining the original support face."""
     contact = None
     if loading and (cargo is not None or len(payload) >= 80):
-        from packing import fit, outline, support_ok, SIZES
-        spec = cargo if cargo is not None else fit(payload, plane)
-        if spec['shape'] in SIZES:
+        from packing import measure, outline, support_ok, has_geometry
+        spec = cargo if cargo is not None else measure(payload, plane)
+        if has_geometry(spec):
             contact = outline(spec, True)
     points = area.corners[:, :2]
     sides = ConvexHull(points).equations
@@ -202,7 +211,7 @@ def shifted(pose, dz):
     return out
 
 
-def poses_for(move, legs, target_z, source_z, front):
+def poses_for(move, legs, target_z, source_z, front, *, bypass=False):
     _, grasp, _, _ = legs[1]
     drop = move @ grasp
     high = shifted(grasp, target_z-source_z)
@@ -213,7 +222,9 @@ def poses_for(move, legs, target_z, source_z, front):
     midway = high.copy()
     midway[:3,:3] = Rotation.from_rotvec(middle).as_matrix() @ high[:3,:3]
     xy = high[:2,3]+upper[:2,3]
-    midway[:2,3] = xy/np.linalg.norm(xy)*.58
+    # The usual 580 mm arc crosses the wrist-only buffer. For an unobserved
+    # buffer try an inner waypoint, then check the entire planned trajectory.
+    midway[:2,3] = xy/np.linalg.norm(xy)*(.30 if bypass else .58)
     return [('이송 높이 상승', high), ('이송 경유', midway), ('배치 상공', upper),
             ('배치 하강', drop), ('개방 후 후퇴', retreat),
             ('후퇴 상승', shifted(retreat, high[2,3]-retreat[2,3])),
@@ -229,6 +240,7 @@ class Route:
     plane: np.ndarray
     placed: np.ndarray
     release: int = 3
+    arrival: tuple = None
 
 
 def corridor_height(obstacles, waypoints, radius):
@@ -253,21 +265,59 @@ def local_height(obstacles, footprint, floor_z):
     return max(floor_z, obstacles[near,2].max()) if near.any() else floor_z
 
 
-def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, load):
-    label, goal, angle, tr = leg
+def sampled_poses(tr):
     jt = tr.joint_trajectory
     order = [jt.joint_names.index(j) for j in JOINTS]
-    pieces = list(parts(angle))
-    tool = np.vstack(pieces)
-    plane = source if idx == 0 else dest
-    # Test the full footprint throughout ascent, transit and descent.
     path = np.array([point.positions for point in jt.points])[:, order]
     samples = [path[0]]
     for a, b in zip(path, path[1:]):
         steps = max(1, int(np.ceil(np.max(abs(b-a))/.01)))
         samples.extend(np.linspace(a, b, steps+1)[1:])
     for joints in samples:
-        pose = flange(joints)
+        yield flange(joints)
+
+
+def verify_empty(tr, solids):
+    if solids:
+        model = collision.tool_model(parts(0.))
+        previous = None
+        for pose in sampled_poses(tr):
+            collision.check_pose('버퍼 촬영', pose, solids, model, previous=previous)
+            previous = pose
+
+
+def verify_pick_solids(legs, extra, solids, payload, plane, obstacles):
+    if not solids and not len(obstacles):
+        return
+    grasp = legs[1][1]
+    collision.check_opening('파지', grasp, solids)
+    load = np.vstack((payload, bottom_label.support(payload, plane)))
+    load = load[ConvexHull(load).vertices]
+    tree = collision.camera_tree(obstacles)
+    prefix = bottom_label.transfer_prefix(extra) if extra else []
+    for index, (label, _, angle, tr) in enumerate([*legs[:3], *prefix]):
+        model = collision.tool_model(parts(angle))
+        previous = None
+        for pose in sampled_poses(tr):
+            cargo = bottom_label.transform(load, grasp, pose) if index >= 2 else None
+            collision.check_pose(label, pose, solids, model, cargo, tree=tree, previous=previous)
+            previous = pose
+
+
+def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, load,
+                    solids=(), released=None):
+    label, goal, angle, tr = leg
+    pieces = list(parts(angle))
+    model = collision.tool_model(pieces)
+    tool = model[0]
+    plane = source if idx == 0 else dest
+    tree = collision.camera_tree(obstacles)
+    previous = None
+    for pose in sampled_poses(tr):
+        cargo = bottom_label.transform(load, start, pose) if idx <= 3 else None
+        collision.check_pose(label, pose, solids, model, cargo, released if idx >= 4 else None,
+                             tree, previous)
+        previous = pose
         floor, gap = clearance(pose, plane, obstacles, pieces)
         require(min(floor, gap) >= MARGIN, f'{label} 그리퍼 간섭')
         if idx <= 3:
@@ -278,7 +328,6 @@ def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, 
                         f'{label} 수직 이탈')
                 require(np.min(base[:, 2]-height(plane, base[:, :2])) >= -.5, f'{label} 바닥 간섭')
             else:
-                cargo = bottom_label.transform(load, start, pose)
                 highest = local_height(obstacles, cargo, floor_z)
                 require(cargo[:,2].min() >= highest+MARGIN, '이송 중 물체 높이 부족')
         elif idx >= 5:
@@ -289,7 +338,65 @@ def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, 
                     f'{label} 후퇴 여유 부족 | 그리퍼 Z {lowest:.1f} mm, 경로 내 필요 Z {highest+MARGIN:.1f} mm')
 
 
-def build_route(planner, name, area, plane, payload, others, start, front, display, legs, extra, move):
+class BufferSurveyNeeded(ValueError):
+    """A route cannot be verified without current wrist depth."""
+
+
+def check_buffer_bypass(region, legs, grasp, payload):
+    """Exclude the full vertical column, including the 40 mm observation halo."""
+    from itertools import product
+    faces = ConvexHull(region).equations
+    # A separating buffer edge must exist for every sampled tool/load box.
+    def corners(points):
+        return np.array(list(product(*zip(points.min(0),points.max(0)))))
+
+    tool = corners(np.vstack([piece for angle in np.linspace(0.,.93,12)
+                              for piece in parts(angle)]))
+    load = corners((payload-grasp[:3,3]*1000)@grasp[:3,:3])
+    local = np.vstack((tool,load))
+    for _,_,_,tr in legs:
+        jt = tr.joint_trajectory
+        order = [jt.joint_names.index(j) for j in JOINTS]
+        prev = np.asarray(jt.points[0].positions)[order]
+        for point in jt.points:
+            end = np.asarray(point.positions)[order]
+            steps = max(1,int(np.ceil(np.max(abs(end-prev))/.01)))
+            for i in range(1,steps+1):
+                pose = flange(prev+(end-prev)*(i/steps))
+                xy = local@pose[:2,:3].T+pose[:2,3]*1000
+                if not np.any(np.min(xy@faces[:,:2].T+faces[:,2],axis=0)>40+MARGIN):
+                    raise BufferSurveyNeeded('이송 경로가 버퍼 인접 영역을 통과합니다.')
+            prev = end
+
+
+def build_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
+                move, *, bypass=False, buffer_region=None, next_pick=None):
+    # Only plan alternatives here. deliver() sends the selected route once.
+    require(not bypass or buffer_region is not None, '버퍼 우회 검사 영역 누락')
+    modes = (True, False) if name == BOX else (False,)
+    for direct in modes:
+        for target in ((next_pick, None) if next_pick is not None else (None,)):
+            try:
+                result = _plan_route(planner, name, area, plane, payload, others, start, front,
+                                     display, legs, extra, move, bypass=bypass, direct=direct,
+                                     next_pick=target)
+                if bypass:
+                    load = np.vstack((payload, bottom_label.support(payload, plane)))
+                    check_buffer_bypass(buffer_region, [*legs[:3], *result.legs], legs[1][1], load)
+                return result
+            except ValueError as exc:
+                if str(exc) in ('중단 요청', 'Stopped by operator'):
+                    raise
+                if target is not None:
+                    print(f'다음 물체 직행 제외 | {exc} | 정면 복귀 검토', flush=True)
+                elif direct:
+                    print(f'적재함 직행 제외 | {exc} | 경유 경로 검토', flush=True)
+                else:
+                    raise
+
+
+def _plan_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
+                move, *, bypass, direct, next_pick):
     grasp = legs[1][1]
     support = bottom_label.support(payload, plane)
     src_z = np.min(support[:,2])/1000
@@ -305,14 +412,21 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
     restored_z = prev[2, 3] - grasp[2, 3] + src_z
     # XY waypoints are independent of cruise height. Use the corridor only
     # for planning. Verification below always sees the complete scene.
-    trial = poses_for(move, legs, restored_z, src_z, front)
-    waypoints = [trial[i][1][:2,3]*1000 for i in (0,1,2,5,6,7)]
+    trial = poses_for(move, legs, restored_z, src_z, front, bypass=bypass)
+    cruise = (0,2,5,6,7) if direct else (0,1,2,5,6,7)
+    if next_pick is not None:
+        cruise = tuple(i for i in cruise if i != 6)
+        trial[7] = ('다음 물체 상공 직행', next_pick[1])
+    waypoints = [trial[i][1][:2,3]*1000 for i in cruise]
     tool = np.vstack(list(parts(0))) @ grasp[:3,:3].T
     radius = max(np.linalg.norm(tool[:,:2],axis=1).max(),
                  np.linalg.norm(load[:,:2]-waypoints[0],axis=1).max())
     highest = max(floor_z, placed[:,2].max(), corridor_height(obstacles, waypoints, radius))
     transit_z = max(.17, (highest+50)/1000, restored_z)
-    route = poses_for(move, legs, transit_z, src_z, front)
+    route = poses_for(move, legs, transit_z, src_z, front, bypass=bypass)
+    if next_pick is not None:
+        route[7] = trial[7]
+    collision.check_opening("배치 개방", route[3][1], area.solids)
     check_closure(route[3][1], area.plane, obstacles)
     # Keep canonical stage indices for clearance checks, even without the ascent.
     first = 1 if prefix and transit_z == restored_z else 0
@@ -321,6 +435,10 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
     transfers = []
     after_release = np.vstack((obstacles, placed))
     for index, (label, goal) in enumerate(route[first:], start=first):
+        if (direct and index == 1) or (next_pick is not None and index == 6):
+            continue
+        if direct and index == 2:
+            label = '적재함 상공 직행'
         angle = legs[2][2] if index <= 3 else 0.
         tr, joints = plan_leg(planner, planner.cart, planner.fk, joints, goal, angle,
                               np.linalg.norm(prev[:3,3]-goal[:3,3]), transit=index in (1, 2) or index >= 5)
@@ -328,7 +446,8 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
         leg = (label, goal, angle, tr)
         # The initial retreat follows the original approach in reverse.
         scene = after_release if index >= 5 else obstacles
-        verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load)
+        verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load,
+                        area.solids, area.released)
         transfers.append(leg)
         copy = deepcopy(tr)
         jt = copy.joint_trajectory
@@ -339,21 +458,25 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
                 if field:
                     field.append(0.)
         if index == 3:
+            release = len(transfers)-1
             animate_jaw(jt, angle, 0., goal, area.plane, obstacles)
         preview.trajectory.append(copy)
         prev = goal
-    require(np.max(abs(joints-start)) < .008, '이송 후 정면 관절 불일치')
-    return Route(name, transfers, preview, obstacles, area.plane, placed, release=3-first)
+    if next_pick is None:
+        require(np.max(abs(joints-start)) < .008, '이송 후 정면 관절 불일치')
+    else:
+        require(np.max(abs(joints-next_pick[0])) < .005, '다음 파지 시작 관절 불일치')
+    return Route(name, transfers, preview, obstacles, area.plane, placed, release=release, arrival=next_pick)
 
 
-def plan_transfer(planner, name, area, plane, payload, others, start, front, display, legs, extra, cargo=None):
+def plan_transfer(planner, name, area, plane, payload, others, start, front, display, legs, extra, cargo=None, next_pick=None):
     error = '경계와 기존 물체 사이에 빈 공간 부족'
     for count, move in enumerate(placements(payload, plane, area, loading=name == BOX, cargo=cargo)):
         if count >= 8:
             break
         try:
             return build_route(planner, name, area, plane, payload, others, start, front,
-                               display, legs, extra, move)
+                               display, legs, extra, move, next_pick=next_pick)
         except ValueError as exc:
             error = str(exc)
             print(f'{name} 배치 후보 제외 | {error}', flush=True)
@@ -371,36 +494,71 @@ def deliver(route, motion, send, held):
                 require(opening(send) >= 98 and gripper_state(send) == 1, '배치 후 개방 확인 실패')
         guard()
         print(f'{route.name} | {label}', flush=True)
-        motion.execute_checked(trajectory)
+        execute_once(motion, trajectory, guard)
         time.sleep(.4)
         wait_arrival(motion, goal, guard)
         guard()
         if idx == route.release:
-            measured, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
+            measured, _ = stationary_pose(motion, guard=guard)
             pose_check(measured, goal)
             check_closure(measured, route.plane, route.obstacles)
             guard()
             grip(send)
 
 
-def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, frames=None):
+def observe_buffer(wrist, saved, motion, frames):
+    # The pose must match the new image, so discard the entire failed batch.
+    def capture():
+        batch = []
+        options = {'frames': batch} if frames is not None else {}
+        points = observe(wrist, saved, motion, wrist=True, **options)
+        return points, batch
+
+    points, batch = retry_read(motion, capture, FEEDBACK_TIMEOUT)
+    if frames is not None:
+        frames.extend(batch)
+    return points
+
+
+def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, frames=None,
+           connection=None, solids=()):
     """Preview the empty-gripper round trip before taking the wrist depth sample."""
     from buffer_area import viewpoint, CONFIG
     from front_return import plan_home
     from scanning import DisplayTrajectory
     goal, q = viewpoint()
     saved = json.loads(CONFIG.read_text())
-    display = DisplayTrajectory()
-    display.trajectory_start.joint_state.name = JOINTS
-    display.trajectory_start.joint_state.position = start.tolist()
-    checks = []
+    def round_trip(origin):
+        display = DisplayTrajectory()
+        display.trajectory_start.joint_state.name = JOINTS
+        display.trajectory_start.joint_state.position = origin.tolist()
+        checks = []
+        for a, b in ((origin, q), (q, origin)):
+            tr, check = plan_home(motion, fixed, None, config, a, b, scan_speed=True)
+            verify_empty(tr, solids)
+            display.trajectory.append(tr)
+            checks.append(check)
+        return display, checks
+
     error = None
-    for a, b in ((start, q), (q, start)):
-        tr, check = plan_home(motion, fixed, None, config, a, b, scan_speed=True)
-        display.trajectory.append(tr)
-        checks.append(check)
+    if connection is not None and connection[0].entry is not None:
+        sorter, legs, previous = connection
+        try:
+            display, checks = round_trip(sorter.entry[0])
+        except ValueError as exc:
+            # Only planning may fall back. Never replay a failed movement.
+            require(not motion.stop.is_set(), '중단 요청')
+            print(f'버퍼 촬영 직행 제외 | {exc}', flush=True)
+            if solids:
+                verify_empty(legs[5][3], solids)
+            sorter.before_survey(legs, previous, send)
+            display, checks = round_trip(start)
+        else:
+            start, front = sorter.entry
+    else:
+        display, checks = round_trip(start)
     pub.publish(display)
-    approve(confirm, '빈 그리퍼로 버퍼 촬영 자세까지 이동한 뒤 정면으로 복귀합니다. 버퍼 위쪽 이동 공간을 확인하세요.')
+    approve(confirm, '빈 그리퍼로 버퍼 촬영 자세까지 이동한 뒤 출발 자세로 복귀합니다. 버퍼 위쪽 이동 공간을 확인하세요.')
     for idx, target in enumerate((goal, front)):
         require(np.max(abs(motion.measured()-(q if idx else start))) < .01, '버퍼 촬영 출발 자세 불일치')
         checks[idx]()
@@ -412,7 +570,7 @@ def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, fr
         wait_arrival(motion, target)
         if not idx:
             try:
-                obstacles = observe(wrist, saved, motion, wrist=True, **({'frames':frames} if frames is not None else {}))
+                obstacles = observe_buffer(wrist, saved, motion, frames)
             except ValueError as exc:
                 # Finish only the approved empty return when sensing fails.
                 error = exc
@@ -428,6 +586,40 @@ def approve(confirm, text):
 
 
 class Sorter:
+    entry = None
+    next_pick = None
+
+    def publish_route(self, display):
+        if self.entry is not None:
+            display = deepcopy(display)
+            del display.trajectory[0]
+            display.trajectory_start.joint_state.position = [*self.entry[0].tolist(), 0.]
+        self.pub.publish(display)
+
+    def before_survey(self, legs, display, send):
+        if self.entry is None:
+            return
+        # The survey round trip is validated from front. Reuse the checked
+        # empty return from the same overhead pose, without descending.
+        _, goal, _, tr = legs[5]
+        jt = tr.joint_trajectory
+        q = np.asarray(jt.points[0].positions)[[jt.joint_names.index(j) for j in JOINTS]]
+        require(np.max(abs(q-self.entry[0])) < .005, '버퍼 촬영 복귀 연결 불일치')
+        preview = deepcopy(display)
+        preview.trajectory_start.joint_state.position = [*q.tolist(), 0.]
+        del preview.trajectory[:-1]
+        self.pub.publish(preview)
+        approve(self.confirm, '버퍼 촬영을 위한 정면 복귀')
+        def guard():
+            require(not self.motion.stop.is_set(), '중단 요청')
+            require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
+        guard()
+        require(np.max(abs(self.motion.measured()-q)) < .01, '버퍼 촬영 출발 관절 불일치')
+        pose_check(stationary_pose(self.motion)[0], self.entry[1])
+        execute_once(self.motion, tr, guard)
+        wait_arrival(self.motion, goal, guard)
+        self.entry = None
+
     def __init__(self, node, codes, motion, config, start, front, pub, confirm, *, project=None):
         from camera import Camera
         from buffer_area import viewpoint, CONFIG
@@ -464,7 +656,8 @@ class Sorter:
         if BUFFER in needed:
             if self.buffer is None:
                 self.buffer = survey(self.motion, self.pub, self.confirm, send, self.fixed,
-                                     self.config, self.wrist, self.start, self.front)
+                                     self.config, self.wrist, self.start, self.front,
+                                     connection=(self, legs, display))
             areas[BUFFER] = self.buffer
         if BOX in needed:
             areas[BOX] = Area(self.box_config, observe(self.box, self.box_config, self.motion))
@@ -472,10 +665,10 @@ class Sorter:
         routes = {}
         cargo = None
         if payload is not None and len(payload)>=80:
-            from packing import SIZES, fit
+            from packing import has_geometry, measure
             from placement_pose import carried
-            spec = getattr(self, "specs", {}).get(number) or fit(payload,plane)
-            if spec['shape'] in SIZES:
+            spec = getattr(self, "specs", {}).get(number) or measure(payload,plane)
+            if has_geometry(spec):
                 cargo,payload,_,estimate = carried(spec,legs[1][1],payload)
                 if estimate['turn']:
                     from tilt_execute import recheck
@@ -488,12 +681,12 @@ class Sorter:
                                     *(p for k, group in self.reserved.items() if k != name for p in group)])
             scene = Area(area.config, np.vstack([area.obstacles, *self.reserved[name]]))
             routes[name] = plan_transfer(planner, name, scene, plane, payload, all_points,
-                                         self.start, self.front, display, legs, extra, cargo)
+                                         self.start, self.front, display, legs, extra, cargo, self.next_pick)
         previews = [(k, r.display) for k, r in routes.items()]
         if destination(code) == ORIGINAL:
             previews.append((ORIGINAL, display))
         for index, (name, preview) in enumerate(previews, 1):
-            self.pub.publish(preview)
+            self.publish_route(preview)
             prefix = '바닥면 검사 후 ' if extra else ''
             branch = {BUFFER:'취급주의', BOX:'일반·중량', ORIGINAL:'미확인·불일치'}[name]
             approve(self.confirm, f'물체 {number} ({index}/{len(previews)}) {prefix}{branch} → {name}. '
@@ -504,6 +697,7 @@ class Sorter:
             name = destination(label)
             print(f'물체 {number} | {label} → {name}', flush=True)
             if name == ORIGINAL:
+                self.entry = None
                 return False
             route = routes[name]
             if cargo is not None:
@@ -512,6 +706,7 @@ class Sorter:
                 verify_grip(dict(cargo,id=number,alignment=estimate,transfer_start=start_pose),
                             self,send,held)
             deliver(route, self.motion, send, held)
+            self.entry = route.arrival if self.next_pick is not None else None
             self.reserved[name].append(route.placed)
             if name == BUFFER:
                 self.buffer = None

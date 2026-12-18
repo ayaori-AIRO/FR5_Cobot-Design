@@ -17,7 +17,7 @@ from hex_tilt_preview import review
 from pick_one import (check_held, command, gripper_state, opening, perform, pose_check,
                       report_scene_mode, require, verify_live, wait_arrival)
 from reconstruction import read_view
-from scanning import JOINTS, FlangeFeedback, Replay, wrist_transform
+from scanning import JOINTS, FlangeFeedback, ScanReplay as Replay, wrist_transform, execute_once, stationary_pose
 from silhouette import depth_evidence, project, FREE_SPACE_MARGIN
 from tilt_geometry import MARGIN, clearance, parts, check_open_descent, open_pad_hits
 from tilt_rviz import Planner, check_closure, flange, plan_cycle, publish_paths
@@ -227,14 +227,14 @@ def verify_vertical(folder, goal, model, edges, number, observe, confirm):
 
 
 def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode='경사', *,
-                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None, dispatch=None):
+                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None, dispatch=None, sorter=None):
     validate_legs(legs, return_front=return_front)
     initial = entry if entry is not None else (start, front)
 
     def ready(state=initial):
         joints, pose = state
         require(np.max(abs(motion.measured()-joints)) < .01, '계획한 연결 또는 정면 관절 자세 불일치')
-        pose_check(motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)[0], pose)
+        pose_check(stationary_pose(motion)[0], pose)
         require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
 
     ready()
@@ -250,15 +250,20 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
     ready()
 
     def move(index, held=None):
+        if index == 0 and sorter is not None and entry is not None:
+            ready(end_state(legs[:1]))
+            print('다음 물체 상공 확인 | 중복 접근 생략', flush=True)
+            return
         label, goal, _, trajectory = legs[index]
         if held is None:
             require(opening(send) >= 98 and gripper_state(send) == 1, '열림 확인 실패')
         else:
             check_held(send, held)
         print(label, flush=True)
-        motion.execute_checked(trajectory)
+        held_guard = None if held is None else lambda: check_held(send, held)
+        execute_once(motion, trajectory, held_guard)
         time.sleep(.4)
-        wait_arrival(motion, goal, None if held is None else lambda: check_held(send, held))
+        wait_arrival(motion, goal, held_guard)
         if index == 2 and inspection is not None:
             extra, photograph = inspection
             def guard():
@@ -268,10 +273,10 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
             for step, (name, expected, _, path) in enumerate(extra):
                 guard()
                 print(name, flush=True)
-                motion.execute_checked(path)
+                execute_once(motion, path, guard)
                 time.sleep(.4)
                 wait_arrival(motion, expected, guard)
-                if step == 2:
+                if step == bottom.PRESENT_STEP:
                     direct = photograph(expected, guard) is True and dispatch is not None
                 guard()
                 if direct and step + 1 == len(bottom.transfer_prefix(extra)):
@@ -279,14 +284,17 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
                     break
         if index in (1, 3):
             # Check the actual flange pose before closing or releasing.
-            pose, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
+            pose, _ = stationary_pose(motion, guard=held_guard)
             pose_check(pose, goal)
             check_pose(pose)
             if held is not None:
                 check_held(send, held)
 
     transferred = perform(move, send, width, dispatch=dispatch)
-    if transferred:
+    if transferred and sorter is not None and sorter.entry is not None:
+        ready(sorter.entry)
+        print('분류 이송 및 다음 물체 상공 도착 완료', flush=True)
+    elif transferred:
         ready((start, front))
         print('분류 이송 및 정면 복귀 완료', flush=True)
     elif return_front:
@@ -390,7 +398,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             from scan_labels import detector
             model = detector()
             fixed_rgb = Camera(node)
-        feedback = FlangeFeedback(node.get_clock(), use_rpc=True)
+        feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
         motion = Replay(node, feedback)
         if stop is not None:
             motion.stop = stop
@@ -480,7 +488,9 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                 nonlocal inspection_result
                 face = bottom.transform(bottom.support(models[i], plane), legs[1][1], expected)
                 try:
-                    inspection_result = bottom.inspect(motion, fixed_rgb, model, config, face, guard)
+                    inspection_result = bottom.inspect(
+                        motion, fixed_rgb, model, config, face, guard,
+                        allow_unlabeled=not sorting or codes[i] == 'unknown')
                 except cv2.error as exc:
                     print(f'바닥면 영상 처리 실패 | {exc}', flush=True)
                     inspection_result = dict(code='unknown', hits=[], frames=0)
@@ -492,7 +502,10 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                     planner = Planner(node)
                     planner.wait = motion.wait
                 require(not motion.stop.is_set(), '중단 요청')
-                require(np.max(abs(motion.measured()-start)) < .01, '분류 시작 정면 자세 불일치')
+                expected = sorter.entry[0] if sorter.entry is not None else start
+                require(np.max(abs(motion.measured()-expected)) < .01, '분류 시작 관절 자세 불일치')
+                sorter.next_pick = (end_state(plans[order[seq+1]][0][:1])
+                                    if seq+1 < len(order) else None)
                 validate_scene()
                 args = (i, planner, send, plane, models[i], scene_for(i), displays[seq], legs, inspections.get(i, []))
                 if project is None:
@@ -501,10 +514,16 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                     try:
                         transfer = project.prepare(sorter, *args, width)
                     except ValueError as exc:
-                        if not str(exc).startswith('버퍼 배치 불가') or not project.unload(
-                                sorter, planner, send, np.vstack([scene_for(i),models[i]]), early=True):
+                        if not str(exc).startswith('버퍼 배치 불가'):
                             raise
+                        sorter.before_survey(legs, displays[seq], send)
+                        next_pick, sorter.next_pick = sorter.next_pick, None
+                        if not project.unload(sorter, planner, send, np.vstack([scene_for(i),models[i]]), early=True):
+                            raise
+                        sorter.next_pick = next_pick
                         transfer = project.prepare(sorter, *args, width)
+
+                entry = sorter.entry
 
                 def dispatch(held):
                     require(not motion.stop.is_set(), '중단 요청')
@@ -516,7 +535,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                 try:
                     opts = {'inspection': (inspections[i], photograph)} if i in inspections else {}
                     if dispatch is not None:
-                        opts['dispatch'] = dispatch
+                        opts.update(dispatch=dispatch, sorter=sorter)
                     execute_cycle(motion, send, legs, width, start, front, validate_scene,
                                   mode=f'{sign*30:+d}° 경사' if sign else '수직',
                                   confirmed=batch and replacement is None, replacement=replacement,

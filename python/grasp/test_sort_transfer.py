@@ -11,6 +11,79 @@ import sort_transfer as s
 
 
 class SortTest(unittest.TestCase):
+    def test_box_direct_release_and_preview_with_and_without_inspection(self):
+        empty = np.empty((0,3))
+        scene = s.Area(dict(plane=[0.,0.,0.], vertices_m=[[0.,0.,0.]]), empty)
+        payload = np.array([[x,y,z] for x in (480.,520.) for y in (-20.,20.) for z in (5.,65.)])
+        grasp = np.eye(4)
+        grasp[:3,3] = [.5,0.,.25]
+        move = np.eye(4)
+        move[:3,3] = [-.2,.4,.01]
+
+        def trajectory():
+            return SimpleNamespace(joint_trajectory=SimpleNamespace(joint_names=list(s.JOINTS),points=[]))
+
+        def plan(*args, **kwargs):
+            return trajectory(), np.zeros(6)
+
+        for inspection in (False, True):
+            for blocked in (False, True, "link", "fallback"):
+                with self.subTest(inspection=inspection, blocked=blocked):
+                    legs = [('source',s.shifted(grasp,z),jaw,trajectory())
+                            for z,jaw in ((.1,0.),(0.,0.),(.05,.4))]
+                    extra = [('inspect',s.shifted(grasp,.2),.4,trajectory())]*4 if inspection else []
+                    prefix = 6 if inspection else 3
+                    display = SimpleNamespace(trajectory=list(range(10)))
+                    def verify(leg, *args):
+                        if blocked == 'fallback' and leg[0] == '다음 물체 상공 직행':
+                            raise ValueError('간섭')
+                        if blocked is True and leg[0] == '적재함 상공 직행':
+                            raise ValueError('이송 중 물체 높이 부족')
+                    with patch.object(s,'endpoint',return_value=np.zeros(6)), patch.object(
+                            s,'plan_leg',side_effect=plan), patch.object(s,'pose_check'), patch.object(
+                            s,'flange'), patch.object(s,'verify_transfer',side_effect=verify), patch.object(
+                            s,'check_closure'), patch.object(s,'animate_jaw'):
+                        route = s.build_route(Mock(),s.BOX,scene,np.zeros(3),payload,empty,
+                                              np.zeros(6),grasp,display,legs,extra,move,
+                                              next_pick=(np.zeros(6),grasp) if isinstance(blocked,str) else None)
+                    labels = [leg[0] for leg in route.legs]
+                    self.assertEqual('이송 경유' in labels, blocked is True)
+                    self.assertEqual('적재함 상공 직행' in labels, blocked is not True)
+                    self.assertEqual(labels[route.release:route.release+2], ['배치 하강','개방 후 후퇴'])
+                    self.assertEqual(len(route.display.trajectory),prefix+len(labels))
+                    self.assertEqual(labels[-1],'다음 물체 상공 직행' if blocked=='link' else '정면 복귀')
+                    self.assertEqual(route.arrival is not None, blocked=='link')
+                    self.assertEqual(len(display.trajectory),10)
+
+    def test_buffer_round_trip_from_next_overhead(self):
+        obj = s.Sorter.__new__(s.Sorter)
+        obj.entry = np.ones(6), np.eye(4)
+        q = np.full(6, 2.)
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        motion.measured.side_effect = [obj.entry[0], q]
+        fixed = Mock(signature={})
+        with patch('buffer_area.viewpoint',return_value=(np.eye(4),q)), patch.object(
+                Path,'read_text',return_value='{}'), patch('front_return.plan_home',
+                return_value=(Mock(),Mock())) as plan, patch.object(s,'approve'), patch.object(
+                s,'opening',return_value=100), patch.object(s,'gripper_state',return_value=1), patch.object(
+                s,'wait_arrival'), patch.object(s,'observe_buffer'), patch('time.sleep'):
+            s.survey(motion,Mock(),None,None,fixed,{'camera':{}},None,np.zeros(6),np.eye(4),
+                     connection=(obj,None,None))
+        self.assertEqual(motion.execute_checked.call_count,2)
+        np.testing.assert_equal(plan.call_args_list[0].args[4],obj.entry[0])
+        np.testing.assert_equal(plan.call_args_list[1].args[5],obj.entry[0])
+
+    def test_direct_path_must_clear_unobserved_buffer(self):
+        direct, fallback = Mock(legs=[]), Mock(legs=[])
+        with patch.object(s, '_plan_route', side_effect=[direct, fallback]), patch.object(
+                s.bottom_label, 'support', return_value=np.zeros((4,3))), patch.object(
+                s, 'check_buffer_bypass', side_effect=[s.BufferSurveyNeeded('근접'),None]) as check:
+            result = s.build_route(None,s.BOX,None,None,np.zeros((4,3)),None,None,None,None,
+                                   [(None,np.eye(4))]*3,[],None,bypass=True,buffer_region=np.eye(2))
+        self.assertIs(result, fallback)
+        self.assertEqual(check.call_count,2)
+
     def test_cruise_height_uses_segment_not_entire_scene(self):
         path = np.array([[0.,0.], [0.,0.], [500.,0.]])
         points = np.array([[250.,400.,380.], [250.,49.,120.], [0.,0.,50.]])
@@ -117,6 +190,38 @@ class SortTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             s.recover_floor(camera, z*0, config)
 
+    def test_buffer_retry_discards_frames_from_failed_pose(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        frames = []
+        samples = iter(['old', 'new'])
+
+        def capture(*args, frames, **kwargs):
+            frames.append(next(samples))
+            if frames == ['old']:
+                raise ValueError('No FR5 feedback near image: No matching timestamp')
+            return 'points'
+
+        with patch.object(s, 'observe', side_effect=capture):
+            self.assertEqual(s.observe_buffer(None, {}, motion, frames), 'points')
+        self.assertEqual(frames, ['new'])
+        motion.execute_checked.assert_not_called()
+
+    def test_arrival_and_release_feedback_retry_without_repeating_commands(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        gap = ValueError('Incomplete FR5 feedback around image')
+        pose = np.eye(4)
+        motion.feedback.at_rest.side_effect = [gap, (pose, None), gap, (pose, None)]
+        route = s.Route('test', [('step', pose, 0., 7)], None, None, None, None, release=0)
+        with patch.object(s, 'check_held') as held, patch('time.sleep'), \
+                patch.object(s, 'grip') as release, patch.object(s, 'check_closure'):
+            s.deliver(route, motion, None, 75)
+        self.assertGreaterEqual(held.call_count, 4)
+        motion.execute_checked.assert_called_once_with(7)
+        release.assert_called_once_with(None)
+        self.assertEqual(motion.feedback.at_rest.call_count, 4)
+
     def test_release_only_after_verified_arrival(self):
         motion = Mock()
         motion.stop.is_set.return_value = False
@@ -134,3 +239,66 @@ class SortTest(unittest.TestCase):
             release.assert_called_once_with(None)
             self.assertEqual(motion.execute_checked.call_args.args[0], 4)
 
+
+
+class BufferVisitTest(unittest.TestCase):
+    def prepare(self, code, *, blocked=False, cached=False, initial=False):
+        from project_run import Project
+        job = Project.__new__(Project)
+        job.data = dict(count=0 if initial else 1, scans=[])
+        job.rows = []
+        job.configs = {s.BUFFER:{}}
+        job.items = {1:dict(code=code)}
+        job.preview,job.begin,job.verify_scene = Mock(),Mock(),Mock()
+        empty = np.empty((0,3))
+        scene = s.Area({},empty)
+        sorter = Mock(buffer=scene if cached else None,box_config={})
+        sorter.motion.stop.is_set.return_value = False
+        def plan(item,planner,zone,*args,**kw):
+            if blocked and kw.get('bypass'):
+                raise s.BufferSurveyNeeded('경로 근접')
+            return Mock(),dict(zone=zone)
+        job.plan = Mock(side_effect=plan)
+        with patch.object(s,'survey',return_value=scene) as survey, \
+             patch.object(s,'observe',return_value=empty), patch.object(s,'approve'), \
+             patch('tilt_execute.recheck'), patch('bottom_label.verify'):
+            job.prepare(sorter,1,None,None,None,empty,empty,None,[None,('leg',None)],
+                        [1] if code=='unknown' else [],60)
+            return survey.call_count,job.plan.call_args_list
+
+    def test_initial_empty_buffer(self):
+        for code in ('F1','unknown','N1','H3'):
+            visits, plans = self.prepare(code, initial=True, blocked=True)
+            self.assertEqual(visits, 0)
+            self.assertTrue(plans)
+            self.assertFalse(plans[0].kwargs.get('bypass'))
+
+    def test_only_survey_when_needed(self):
+        for code in ('N1','H3'):
+            visits,plans = self.prepare(code)
+            self.assertEqual(visits,0)
+            self.assertTrue(plans[0].kwargs['bypass'])
+            visits,plans = self.prepare(code,blocked=True)
+            self.assertEqual(visits,1)
+            self.assertEqual([p.args[2] for p in plans],[s.BOX,s.BOX])
+        self.assertEqual(self.prepare('F1')[0],1)
+        self.assertEqual(self.prepare('F1',cached=True)[0],0)
+        visits,plans = self.prepare('unknown')
+        self.assertEqual(visits,1)
+        self.assertEqual([p.args[2] for p in plans],[s.BOX,s.BOX,s.BUFFER])
+
+    def test_unobserved_column_checks_entire_sweep_even_at_height(self):
+        zone = np.array([[90,-10],[110,-10],[110,10],[90,10]])
+        def pose(q):
+            p = np.eye(4)
+            p[:3,3] = [q[0],q[1],.5]
+            return p
+        tool = np.array([[-5,-5,-150],[5,5,0]])
+        def check(y):
+            points = [SimpleNamespace(positions=[x,y]+[0.]*(len(s.JOINTS)-2)) for x in (0.,.2)]
+            tr = SimpleNamespace(joint_trajectory=SimpleNamespace(joint_names=s.JOINTS,points=points))
+            s.check_buffer_bypass(zone,[('leg',None,0.,tr)],np.eye(4),tool)
+        with patch.object(s,'parts',return_value=[tool]),patch.object(s,'flange',side_effect=pose):
+            check(.2)
+            with self.assertRaises(s.BufferSurveyNeeded):
+                check(0.)

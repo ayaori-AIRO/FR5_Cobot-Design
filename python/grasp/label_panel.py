@@ -110,6 +110,8 @@ class LiveLabels(QThread):
 
 
 def caption(code):
+    if code == 'N0':
+        return '일반(무라벨)', GROUPS['N'][1]
     if code == 'unknown':
         return '미확인', '#afbac7'
     if code == 'conflict':
@@ -175,6 +177,8 @@ class LabelPanel(QWidget):
             cameras = {h['view'] == 'worktable' for h in hits}
             name, color = caption(row['code'])
             camera_text = ('작업대 ✓' if True in cameras else '작업대 —') + ('    손목 ✓' if False in cameras else '    손목 —')
+            if row['code'] == 'N0':
+                camera_text = f"바닥면 확인 {row['bare_frames']}장 · 라벨 없음"
             item = QListWidgetItem(f"물체 {row['id']}   {name}\n{camera_text}")
             item.setForeground(QColor(color))
             if hits and row['code'] != 'conflict':
@@ -270,7 +274,7 @@ class Badges(QWidget):
                 if icon:
                     painter.drawPixmap(box.x()+7, box.y()+7, 42, 42, icon)
                 else:
-                    painter.drawText(box.adjusted(0, 0, -108, 0), Qt.AlignCenter, '?')
+                    painter.drawText(box.adjusted(0, 0, -108, 0), Qt.AlignCenter, 'N' if row['code'] == 'N0' else '?')
                 painter.drawText(box.x()+56, box.y()+22, f"물체 {row['id']}")
                 painter.setPen(QColor(color))
                 painter.drawText(box.x()+56, box.y()+44, name)

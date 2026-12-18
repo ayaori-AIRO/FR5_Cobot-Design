@@ -1,15 +1,28 @@
 """Offline parallel-jaw candidates for scanned objects. Geometry in mm, base_link."""
 import json
+from functools import lru_cache
 
+from scipy.spatial import ConvexHull
 from scipy.spatial.transform import Rotation
 import cv2
 import numpy as np
 import open3d as o3d
 
-from tilt_geometry import candidates, pad_profile, parts, preview_shift, section
+from tilt_geometry import MARGIN, candidates, pad_profile, parts, preview_shift, section
 
 OPEN = 95.
 GRASP_DEPTHS_MM = (30, 25, 20)
+# Below 20 mm the contact band loses 7 mm to the top and tip margins.
+# Keep at least 11 mm of band for an 8 mm measured patch on each side.
+SHALLOW_DEPTHS_MM = (19, 18)
+# Below 44.4 mm even an 18 mm descent leaves less than about 10 mm
+# after full extension. Try smaller descents only for these low objects.
+LOW_HEIGHT_MM = 44.4
+# At 80 mm opening the AG95 pads have advanced 6.4 mm from fully open.
+# Use only 6 mm, and only if all measured points fit within +/-40 mm.
+LOW_HALF_WIDTH_MM = 40.
+LOW_EXTENSION_MM = 6.
+LOW_DEPTHS_MM = tuple(range(17, 9, -1))
 # Approximate finger envelope for preview, not a robot collision model.
 THICK, SPAN = 12., 24.
 
@@ -59,6 +72,22 @@ def floor_gap_mm(tip_mm, yaw_deg, plane):
     cs, sn = np.cos(yaw), np.sin(yaw)
     rise = abs(a*cs+b*sn)*(OPEN/2+THICK) + abs(b*cs-a*sn)*SPAN/2
     return float(z - (a*x+b*y+c*1000+rise))
+
+
+@lru_cache(maxsize=1)
+def closure_vertices():
+    # Match tilt_rviz.check_closure. The minimum distance to a plane
+    # always occurs at a hull vertex, so reuse this envelope across yaws.
+    xyz = np.vstack([part for q in np.linspace(0., .93, 95) for part in parts(q)])
+    return xyz[ConvexHull(xyz).vertices]
+
+
+def closure_floor_mm(tip, yaw, plane):
+    rotation = Rotation.from_euler('xyz', [np.pi, 0, np.radians(yaw)]).as_matrix()
+    normal = np.r_[-plane[:2], 1.]
+    flange = np.asarray(tip) + [0, 0, OPEN_TIP_M*1000]
+    lowest = (closure_vertices() @ (rotation.T @ normal)).min()
+    return float((lowest + flange @ normal - 1000*plane[2])/np.linalg.norm(normal))
 
 
 def contact(local, sign, edge):
@@ -145,16 +174,22 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None, box_wid
     top = np.median(face[:, 2])
     floor = center @ plane[:2] + plane[2]*1000
     tip = top-depth
-    if depth < 20 or tip-floor < MIN_FLOOR_GAP_MM:
+    if depth < LOW_DEPTHS_MM[-1] or tip-floor < MIN_FLOOR_GAP_MM:
         return None
-    band = points[(points[:, 2] > tip+2) & (points[:, 2] < top-5)]
+    if depth < min(GRASP_DEPTHS_MM) and box_width is not None:
+        return None
+    low = depth < min(SHALLOW_DEPTHS_MM)
+    if low and (depth not in LOW_DEPTHS_MM or top-floor >= LOW_HEIGHT_MM):
+        return None
+    lower = tip+2 - (LOW_EXTENSION_MM if low else 0)
+    band = points[(points[:, 2] > lower) & (points[:, 2] < top-5)]
     if len(band) < 50:
         return None
     xy = center if fixed_xy is None else np.asarray(fixed_xy)
     if np.linalg.norm(xy-center) > 6:
         return None
-    origin = np.r_[xy, (tip+top-3)/2]
-    upper = points[points[:, 2] >= tip] - origin
+    origin = np.r_[xy, (lower+top-5)/2]
+    upper = (points if low else points[points[:, 2] >= tip]) - origin
     best = None
     for yaw in (range(0, 180, 3) if axes is None else axes):
         c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
@@ -165,6 +200,9 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None, box_wid
             # With an entirely missing wall both percentiles can land on
             # the same side. Never count that patch as two contacts.
             lo, hi = min(lo,-box_width/2), max(hi,box_width/2)
+        if low:
+            # Restrict measured support to the 21 mm pad face.
+            local = local[np.abs(local[:, 1]) < 10.5]
         pair = [contact(local, -1, lo), contact(local, 1, hi)]
         if box_width is not None:
             missing = inferred_box_contact(local, pair, box_width)
@@ -182,7 +220,8 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None, box_wid
             if abs(offset) > 2 or not a[0] < 0 < b[0]:
                 continue
             offset = 0.
-        if np.max(np.abs(upper @ basis[:, 0]-offset)) > OPEN/2-3:
+        limit = LOW_HALF_WIDTH_MM if low else OPEN/2-3
+        if np.max(np.abs(upper @ basis[:, 0]-offset)) > limit:
             continue
         target = origin + basis[:, 0]*offset
         clearance = min(30., sweep_clearance_mm(others, [*target[:2], tip], yaw))
@@ -190,6 +229,8 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None, box_wid
             continue
         floor_gap = floor_gap_mm([*target[:2], tip], yaw, plane)
         if floor_gap < MIN_FLOOR_GAP_MM:
+            continue
+        if depth < min(GRASP_DEPTHS_MM) and closure_floor_mm([*target[:2], tip], yaw, plane) < MARGIN:
             continue
         score = (40*(-na @ nb) + 20*(nb[0]-na[0])/2 + 15*(1-abs(offset)/6)
                  + 10*clearance/30 + 10*(1-width/OPEN) + 5*(1-(ea+eb)/10))
@@ -204,12 +245,12 @@ def candidate(points, others, plane, depth, axes=None, *, fixed_xy=None, box_wid
 
 
 def occluded_box_grasp(spec, points, others, plane):
-    """Require a confident catalogue match and a full rectangular top face."""
-    from packing import orientations, SIZES, rotation
-    if (not spec or spec.get('shape') not in SIZES or not spec['shape'].startswith('B')
-            or not (spec.get('separation',0) >= .7 and spec.get('error',np.inf) <= 11)):
+    """Require a measured box or confident legacy match and a full rectangular top face."""
+    from packing import orientations, has_geometry, rotation
+    if (not has_geometry(spec) or not spec['shape'].startswith('B')
+            or (spec['shape']!='BOX' and not (spec.get('separation',0) >= .7 and spec.get('error',np.inf) <= 11))):
         return None
-    w,d,h = orientations(spec['shape'])[spec['pose']]
+    w,d,h = orientations(spec)[spec['pose']]
     face = points[np.abs(points[:,2]-np.percentile(points[:,2],97)) < 5]
     if len(face) < 120:
         return None
@@ -222,7 +263,7 @@ def occluded_box_grasp(spec, points, others, plane):
     uv = (face[:,:2]-center) @ rotation(spec['yaw']).T
     if np.max(abs(np.ptp(uv,axis=0)-[w,d])) > 6:
         return None
-    # Require observed roof points near all four catalogue corners.
+    # Require observed roof points near all four predicted corners.
     for x in (-w/2,w/2):
         for y in (-d/2,d/2):
             if np.count_nonzero(np.linalg.norm(uv-[x,y],axis=1)<10) < 3:
@@ -268,6 +309,16 @@ def alternatives(saved, points, others, plane):
     for depth in depths:
         yield from lateral_alternatives(points, others, plane, depth, yaw, tip)
 
+    fallback = LOW_DEPTHS_MM if saved_depth in LOW_DEPTHS_MM else SHALLOW_DEPTHS_MM
+    for depth in fallback:
+        if depth > saved_depth:
+            continue
+        if depth < saved_depth:
+            grasp = candidate(points, others, plane, depth, [yaw])
+            if grasp:
+                yield '파지 깊이 변경', grasp
+        yield from lateral_alternatives(points, others, plane, depth, yaw, tip)
+
 
 def lateral_alternatives(points, others, plane, depth, yaw, tip):
     for angle in (5, -5):
@@ -292,20 +343,20 @@ def lateral_alternatives(points, others, plane, depth, yaw, tip):
         yield '다른 접촉면', g
 
 
-def face_grasps(spec,points,others,plane,max_depth):
-    """Refit contacts on catalogue face normals before considering oblique grips."""
-    from packing import SIZES, orientations
-    if not spec or spec['shape'] not in SIZES or spec['shape'].startswith('C'):
+def face_grasps(spec,points,others,plane,max_depth, *, depths=GRASP_DEPTHS_MM):
+    """Refit contacts on measured face normals before considering oblique grips."""
+    from packing import dimensions, has_geometry, orientations
+    if not has_geometry(spec) or spec['shape'].startswith('C'):
         return
     key,pose,yaw = spec['shape'],spec['pose'],spec['yaw']
-    w,d,_ = orientations(key)[pose]
+    w,d,_ = orientations(spec)[pose]
     if key.startswith('B'):
         axes = [(yaw,w),(yaw+90,d)]
     elif pose:
         axes = [(yaw,w)]  # end faces, after inclined candidates
     else:
-        axes = [(yaw+a,SIZES[key][0]) for a in (30,90,150)]
-    for depth in GRASP_DEPTHS_MM:
+        axes = [(yaw+a,dimensions(spec)[0]) for a in (30,90,150)]
+    for depth in depths:
         if depth > max_depth:
             continue
         valid = []
@@ -348,7 +399,16 @@ def plan(folder, clouds, config, *, extra=()):
             if grasp and grasp['method']=='box_measured_shift':
                 print(f"물체 {i+1} | 측면을 따라 {grasp['shift_mm']:+} mm 이동해 양쪽 접촉점 확인")
             elif grasp:
-                print(f'물체 {i+1} | 직육면체 윗면·한쪽 측면·규격으로 반대쪽 접촉점 추정')
+                print(f'물체 {i+1} | 직육면체 윗면·한쪽 측면·측정 폭으로 반대쪽 접촉점 추정')
+        if not grasp:
+            for depth in SHALLOW_DEPTHS_MM + LOW_DEPTHS_MM:
+                grasp = next(face_grasps(specs.get(i+1), points, others, plane, depth,
+                                         depths=(depth,)), None)
+                if not grasp:
+                    grasp = candidate(points, others, plane, depth, axes)
+                if grasp:
+                    print(f"물체 {i+1} | 양쪽 접촉 확인 · 파지 깊이 {depth} mm")
+                    break
         objects.append(dict(id=i+1, grasp=grasp, spec=specs.get(i+1)))
     objects.sort(key=lambda item: (item['grasp'] or {'score': -1})['score'], reverse=True)
     for item in objects:
@@ -456,9 +516,22 @@ def pick_targets(item, config, objects, clouds, flange):
     tip = np.array(g['tip_center_mm'])/1000
     width = g['width_mm']
     require(0 <= i < len(objects) and np.linalg.norm(objects[i].center-top) < .008
-            and np.linalg.norm(tip[:2]-top[:2]) <= .0061 and .0199 <= top[2]-tip[2] <= .0301
+            and np.linalg.norm(tip[:2]-top[:2]) <= .0061 and (LOW_DEPTHS_MM[-1]-1e-6 <= (top[2]-tip[2])*1000 <= 30.1)
             and 12 <= width <= 85 and 0 <= g['closing_yaw_deg'] < 180, '파지 후보와 스캔 불일치')
     plane = np.array(config['plane'])
+    depth = (top[2]-tip[2])*1000
+    if depth < min(GRASP_DEPTHS_MM)-1e-6:
+        require(any(abs(depth-d) < 1e-6 for d in SHALLOW_DEPTHS_MM + LOW_DEPTHS_MM)
+                and 'inferred_contact' not in g, '얕은 파지 깊이 또는 접촉점 오류')
+        require(closure_floor_mm(g['tip_center_mm'], g['closing_yaw_deg'], plane) >= MARGIN,
+                '얕은 파지 개폐 중 바닥 여유 부족')
+    if depth < min(SHALLOW_DEPTHS_MM)-1e-6:
+        # Refit both measured walls before accepting a saved low-object pick.
+        fit = candidate(clouds[i]*1000, np.empty((0, 3)), plane, round(depth),
+                        [g['closing_yaw_deg']], fixed_xy=tip[:2]*1000)
+        require(fit is not None and abs(fit['width_mm']-width) <= 2
+                and np.linalg.norm(np.asarray(fit['tip_center_mm'])-tip*1000) < .01,
+                '낮은 물체 양쪽 실측 접촉 재검증 실패')
     # The AG95 four-bar linkage extends by up to 16.4 mm on closure.
     gap = floor_gap_mm(g['tip_center_mm'], g['closing_yaw_deg'], plane)
     require(gap >= MIN_FLOOR_GAP_MM,

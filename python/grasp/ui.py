@@ -16,6 +16,8 @@ from PyQt5.QtWidgets import (QApplication, QLabel, QMainWindow, QWidget, QVBoxLa
 
 HERE = Path(__file__).resolve().parent
 ACTIONS = {'home': '정면 복귀', 'scan': 'SCAN', 'execute': 'EXECUTE'}
+JAW_ACTIONS = {'jaw_open': '그리퍼 열기', 'jaw_close': '그리퍼 닫기'}
+ACTION_NAMES = {**ACTIONS, **JAW_ACTIONS}
 PATHS = ['M3 13L16 2 29 13 M6 12V29H13V20H19V29H26V12',
          'M3 11V3H11 M21 3H29V11 M29 21V29H21 M11 29H3V21',
          'M6 3L28 16 6 29Z']
@@ -231,6 +233,15 @@ class Console(QMainWindow):
             button.clicked.connect(lambda checked, k=key: self.start(k))
             side.addWidget(button)
             self.actions[key] = button
+        side.addWidget(QLabel('AG95 그리퍼'))
+        jaws = QHBoxLayout()
+        for key, title in JAW_ACTIONS.items():
+            button = QPushButton(title.split()[-1])
+            button.setAccessibleName(title)
+            button.clicked.connect(lambda checked, k=key: self.start(k))
+            jaws.addWidget(button)
+            self.actions[key] = button
+        side.addLayout(jaws)
         side.addSpacing(10)
         self.steps = []
         for _ in range(5):
@@ -345,7 +356,7 @@ class Console(QMainWindow):
         self.inventory.setReadOnly(True)
         content.addWidget(self.inventory)
         layout.addLayout(content,1)
-        layout.addWidget(QLabel('일반 · 파랑      중량 · 노랑      취급주의 · 빨강      |      높이는 적재함 또는 버퍼 바닥 기준'))
+        layout.addWidget(QLabel('일반(무라벨 N0 포함) · 파랑      중량 · 노랑      취급주의 · 빨강      |      높이는 적재함 또는 버퍼 바닥 기준'))
         self.support_toggle = QCheckBox('추정 무게중심과 지지 영역 표시')
         self.support_toggle.setChecked(True)
         layout.addWidget(self.support_toggle)
@@ -565,7 +576,7 @@ class Console(QMainWindow):
             button.setEnabled(not self.project and not self.task and not self.review_only and (key != 'execute' or self.ready))
         idle = not self.task and not self.project
         self.stop.setVisible(self.project or self.task == 'simulate' or
-                             (self.task in ACTIONS and not getattr(self, 'rendering', False)))
+                             (self.task in self.actions and not getattr(self, 'rendering', False)))
         self.review.setEnabled(idle)
         for widget in (self.launch, self.target, self.simulate, self.reset_job):
             widget.setEnabled(idle and not self.review_only)
@@ -600,7 +611,9 @@ class Console(QMainWindow):
         self.picture.display(self.images.get(index), '표시할 결과가 없습니다.')
 
     def start(self, task, source=''):
-        if self.task or (task in ACTIONS and self.review_only) or (task == 'execute' and not self.ready):
+        if task in JAW_ACTIONS and self.project:
+            return
+        if self.task or (task in self.actions and self.review_only) or (task == 'execute' and not self.ready):
             return
         self.task = task
         self.motion_detail = ''
@@ -628,7 +641,7 @@ class Console(QMainWindow):
             self.tabs.setCurrentIndex(2 if task=='simulate' else 0)
         self.controls()
         name = {'simulate':'모의 적재','supply':'공급 확인'}.get(task,'최근 결과')
-        self.report(ACTIONS.get(task, name)+' 준비 중')
+        self.report(ACTION_NAMES.get(task, name)+' 준비 중')
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self.read)
@@ -697,7 +710,7 @@ class Console(QMainWindow):
                 self.error = value
 
     def confirm(self, token):
-        if self.cancelled or self.task not in ACTIONS:
+        if self.cancelled or self.task not in self.actions:
             return
         details = ('스캔 당시 물체 배치가 그대로인지 확인하세요. 실시간 배치 재검사는 꺼져 있습니다.'
                    if self.task == 'execute' else '그리퍼가 비어 있고 완전히 열려 있는지 확인하세요.')
@@ -714,8 +727,13 @@ class Console(QMainWindow):
             details += '\n' + self.motion_detail.split('|')[0] + '\n물체를 들어 돌리는 동안 미끄러짐과 낙하 위험을 확인하세요.'
         if self.task == 'scan':
             details += '\n정면 → 우측 → 오른쪽 라벨 → 상단 → 좌측 → 왼쪽 라벨 → 정면 복귀\n직행이 어려우면 30·60 mm 위를 경유하거나 그 높이에서 촬영합니다.\n복귀 오차가 크면 촬영 정면으로 저속 미세 조정을 한 번 수행합니다.'
-        box = QMessageBox(QMessageBox.Warning, ACTIONS[self.task]+' · 실물 동작',
-                          details+'\nRViz 경로와 주변 사람·장애물·케이블, 비상정지 조작 가능 여부를 확인하세요.')
+        if self.task in JAW_ACTIONS:
+            details = ('물체를 잡고 있다면 열 때 떨어질 수 있습니다. 물체가 받쳐져 있는지 확인하세요.'
+                       if self.task == 'jaw_open' else '손가락과 케이블이 그리퍼 사이에 없는지 확인하세요.')
+            details += '\n로봇팔이 정지해 있는지 확인하세요. 전송된 개폐 명령은 취소할 수 없습니다.'
+        else:
+            details += '\nRViz 경로와 주변 사람·장애물·케이블, 비상정지 조작 가능 여부를 확인하세요.'
+        box = QMessageBox(QMessageBox.Warning, ACTION_NAMES[self.task]+' · 실물 동작', details)
         yes = box.addButton('확인 후 실물 동작', QMessageBox.AcceptRole)
         no = box.addButton('취소', QMessageBox.RejectRole)
         box.setDefaultButton(no)
@@ -738,7 +756,8 @@ class Console(QMainWindow):
             self.report('공급 대기 중단')
             return
         self.proc.write(b'stop\n')
-        self.report('중단 요청 전송 · 정지 상태를 현장에서 확인하세요.')
+        self.report('확인 중단 · 이미 전송한 개폐 명령은 계속될 수 있습니다.' if self.task in JAW_ACTIONS
+                    else '중단 요청 전송 · 정지 상태를 현장에서 확인하세요.')
 
     def finished(self, code, status=QProcess.NormalExit):
         self.read()
@@ -776,7 +795,7 @@ class Console(QMainWindow):
                 if any('bottom_frames' in row for row in self.panel.rows):
                     self.tabs.setCurrentIndex(1)
                     self.sub.setCurrentIndex(5)
-            self.report(ACTIONS.get(task, '모의 적재' if task=='simulate' else '공급 확인')+' 완료')
+            self.report(ACTION_NAMES.get(task, '모의 적재' if task=='simulate' else '공급 확인')+' 완료')
         self.task = None
         self.advance(task, not self.cancelled and not code and status == QProcess.NormalExit)
         self.controls()

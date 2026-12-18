@@ -164,6 +164,15 @@ def recover_right(reference, objects, points, frames):
     shift = np.median(offsets, axis=0)
     if not (.015 < np.linalg.norm(shift) <= .035 and abs(shift[2]) <= .008):
         return None
+    initial = shift.copy()
+    residual = np.linalg.norm(offsets-initial,axis=1)
+    # A partial face biases the segmented centre. Try one shared step toward
+    # the least-squares translation, bounded by one 2 mm reconstruction voxel.
+    if np.any(residual > .012):
+        step = offsets.mean(axis=0)-initial
+        shift = initial + step / max(1.,np.linalg.norm(step)/.002)
+        if not (.015 < np.linalg.norm(shift) <= .035 and abs(shift[2]) <= .008):
+            return None
     corrected = cdist(reference, centers+shift)
     if (np.any(costs[rows,cols] > .040) or np.any(corrected[rows,cols] > .012)
             or np.any((corrected < .025).sum(axis=1) != 1)):
@@ -180,6 +189,8 @@ def recover_right(reference, objects, points, frames):
         sample = sample[::max(1,len(sample)//1000)]
         before = np.median(tree.query(sample)[0])
         after = np.median(tree.query(sample+shift)[0])
+        if residual[i] > .012 and not after < np.median(tree.query(sample+initial)[0]):
+            return None
         if not (after <= .006 and after < before):
             return None
         errors.append([round(float(costs[i,j]*1000),2),round(float(corrected[i,j]*1000),2)])
@@ -328,12 +339,11 @@ def reconstruct(folder, *, on_planning=None):
         clouds[index-1] = cloud
         merged += cloud
         surface += mesh
-        from packing import fit_scan
-        dims = (fit_scan(np.asarray(cloud.points)*1000, np.asarray(config['plane']),
-                         frames.get('top'), index-1) if len(cloud.points)>=80 else dict(shape='unknown'))
+        from packing import measure
+        dims = measure(np.asarray(cloud.points)*1000, np.asarray(config['plane']))
         report["objects"].append(dict(id=index, points=len(obstacle.points), shape_points=len(cloud.points),
                                       triangles=len(mesh.triangles), spec=dims))
-        print(f"물체 {index} | 규격 {dims['shape']} | {dims.get('method','치수·윤곽')}")
+        print(f"물체 {index} | 실측 {dims['shape']} | {np.round(dims['size_mm'],1)} mm")
         print(f"물체 {index} | {len(cloud.points)}점, 삼각형 {len(mesh.triangles)}개")
     folder = folder_out
     report["missing_views"] = missing

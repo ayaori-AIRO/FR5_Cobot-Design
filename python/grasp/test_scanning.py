@@ -98,7 +98,7 @@ class ScanFeedbackTest(unittest.TestCase):
 
     def test_fresh_feedback_after_three_seconds(self):
         with patch.object(scanning.Replay, 'measured', side_effect=[ValueError(self.gap), np.zeros(6)]), \
-                patch('scanning.time.monotonic', side_effect=[0., 4.]):
+                patch('scanning.time.monotonic', side_effect=[0., 0., 4., 4., 4.]):
             np.testing.assert_equal(self.motion.measured(), np.zeros(6))
 
     def test_recover_before_sending_only_once(self):
@@ -107,6 +107,23 @@ class ScanFeedbackTest(unittest.TestCase):
                 patch('handeye_motion.ExecuteTrajectory.Goal'):
             self.motion.execute_checked(self.tr)
         self.motion.execute.send_goal_async.assert_called_once()
+
+    def test_held_retry_lost_grip_prevents_send(self):
+        guard = Mock(side_effect=[None, ValueError('놓침')])
+        with patch.object(scanning.Replay, 'measured', side_effect=ValueError(self.gap)) as read:
+            with self.assertRaisesRegex(ValueError, '놓침'):
+                scanning.execute_once(self.motion, self.tr, guard)
+        read.assert_called_once()
+        self.motion.execute.send_goal_async.assert_not_called()
+        self.assertIsNone(self.motion.feedback_guard)
+
+    def test_goal_failure_is_never_replayed(self):
+        self.motion.execute.send_goal_async.side_effect = ValueError(self.gap)
+        with patch.object(scanning.Replay, 'measured', return_value=np.zeros(6)), \
+                patch('handeye_motion.ExecuteTrajectory.Goal'), self.assertRaises(ValueError):
+            scanning.execute_once(self.motion, self.tr, Mock())
+        self.motion.execute.send_goal_async.assert_called_once()
+        self.assertIsNone(self.motion.feedback_guard)
 
     def test_timeout_and_wrong_start_never_send(self):
         with patch.object(scanning.Replay, 'measured', side_effect=ValueError(self.gap)), \
@@ -435,6 +452,18 @@ class RightViewRegistrationTest(unittest.TestCase):
         np.testing.assert_allclose(shift,self.delta)
         self.assertIs(matched[0],self.objects[-1])
         self.assertTrue(all(after==0 for _,after in errors))
+
+    def test_shared_refinement_requires_surface_improvement(self):
+        self.objects[0].center[0] -= .013
+        # A single displaced centre cannot override accurate surface data.
+        self.assertIsNone(self.recover())
+        self.points[:,0] -= .002
+        matched,shift,errors = self.recover()
+        self.assertEqual(len(matched),3)
+        np.testing.assert_allclose(shift,self.delta+[.002,0,0])
+        self.assertTrue(all(after<=12 for _,after in errors))
+        self.points[-200:,2] += .015
+        self.assertIsNone(self.recover())
 
     def test_bad_surface_or_insufficient_views(self):
         self.points[:200,2] += .02

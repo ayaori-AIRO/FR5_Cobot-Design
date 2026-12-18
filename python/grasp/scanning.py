@@ -51,32 +51,52 @@ class CameraTimeout(ValueError):
     """No synchronized frame or usable depth during the stationary capture."""
 
 
-def stationary_pose(motion):
-    # Only retry a fresh read, never a trajectory or an image timestamp.
+FEEDBACK_TIMEOUT = 8.
+
+
+def stationary_pose(motion, *, guard=None, timeout=FEEDBACK_TIMEOUT, settling=False):
+    # Each attempt needs a new time window, never retimestamp a camera frame.
     return retry_read(motion, lambda: motion.feedback.at_rest(
-        motion.node.get_clock().now().nanoseconds), 8.)
+        motion.node.get_clock().now().nanoseconds), timeout, guard=guard, settling=settling)
 
 
-def retry_read(motion, read, timeout):
+def retry_read(motion, read, timeout, *, guard=None, settling=False):
     deadline = time.monotonic() + timeout
-    warned = False
-    while not motion.stop.is_set():
+    last = None
+
+    def remaining():
+        if motion.stop.is_set():
+            raise ValueError("중단 요청")
+        left = deadline - time.monotonic()
+        if left <= 0:
+            reason = f" | {last}" if last else ""
+            raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {timeout:g}초 초과{reason}")
+        return left
+
+    while True:
+        remaining()
+        if guard is not None:
+            guard()
+            remaining()
         try:
             value = read()
         except ValueError as exc:
             waiting = str(exc) == "Waiting for /joint_states containing j1 through j6"
-            if not waiting and not feedback_gap(exc):
+            moving = settling and str(exc) == "Flange moving: wait until stationary"
+            if not moving and not waiting and not feedback_gap(exc):
                 raise
-            if time.monotonic() >= deadline:
-                raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {exc}") from exc
-            if not warned:
-                print("FR5 피드백 지연 | 새 정지 상태 확인 중", flush=True)
-                warned = True
-            motion.stop.wait(.1)
+            if last is None:
+                print(f"FR5 정지 자세 재확인 중 | 최대 {timeout:g}초 | {exc}", flush=True)
+            last = str(exc)
+            motion.stop.wait(min(.1, remaining()))
             continue
-        if not motion.stop.is_set():
-            return value
-    raise ValueError("중단 요청")
+        remaining()
+        if last is not None:
+            if guard is not None:
+                guard()
+                remaining()
+            print("FR5 정지 피드백 재수신 완료", flush=True)
+        return value
 
 
 class ReturnUnverified(ValueError):
@@ -86,8 +106,20 @@ class ReturnUnverified(ValueError):
 
 
 class ScanReplay(Replay):
-    def measured(self, *, timeout=8.):
-        return retry_read(self, super().measured, timeout)
+    feedback_guard = None
+
+    def measured(self, *, timeout=FEEDBACK_TIMEOUT):
+        return retry_read(self, super().measured, timeout, guard=self.feedback_guard)
+
+
+def execute_once(motion, trajectory, guard=None):
+    # Replay checks measured() before sending the goal. Never retry the goal itself.
+    previous = motion.feedback_guard
+    motion.feedback_guard = guard
+    try:
+        motion.execute_checked(trajectory)
+    finally:
+        motion.feedback_guard = previous
 
 
 def wrist_transform():

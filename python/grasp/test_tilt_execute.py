@@ -39,7 +39,7 @@ class TiltExecutionTest(unittest.TestCase):
         self.motion.feedback.at_rest.return_value = self.legs[i][1].copy(), np.zeros(6)
 
     def simulate(self, answer='A', missed=False, dropped=False, blocked=False, return_front=True,
-                 inspection=None, dispatch=None):
+                 inspection=None, dispatch=None, **opts):
         def send(text):
             if text.startswith('MoveGripper'):
                 self.pos = 100 if ',100,' in text else (0 if missed else 73)
@@ -58,15 +58,15 @@ class TiltExecutionTest(unittest.TestCase):
 
         with patch('builtins.input', return_value=answer), patch('time.sleep'),                 patch('time.monotonic', side_effect=np.arange(0, 100, .2)):
             execute_cycle(self.motion, send, self.legs if return_front else self.legs[:5],
-                          69.2, np.zeros(6), self.front, check, return_front=return_front, inspection=inspection, dispatch=dispatch)
+                          69.2, np.zeros(6), self.front, check, return_front=return_front, inspection=inspection, dispatch=dispatch, **opts)
 
     def test_bottom_after_lift_before_placement(self):
         def photograph(pose, guard):
             guard()
             self.assertEqual(self.pos, 73)
             self.events.append('camera')
-        self.simulate(inspection=([self.legs[2]]*6, photograph))
-        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 'camera', 2, 2, 2, 3, 100, 4, 5])
+        self.simulate(inspection=([self.legs[2]]*4, photograph))
+        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 'camera', 2, 2, 3, 100, 4, 5])
 
     def test_bottom_resolved_skips_only_final_descent(self):
         def transfer(held):
@@ -81,13 +81,30 @@ class TiltExecutionTest(unittest.TestCase):
             self.events.append('camera')
             return True
 
-        self.simulate(inspection=([self.legs[2]]*6, photograph), dispatch=transfer)
-        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 'camera', 2, 2, 'transfer'])
+        self.simulate(inspection=([self.legs[2]]*4, photograph), dispatch=transfer)
+        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 'camera', 2, 'transfer'])
 
     def test_bottom_unknown_completes_descent_before_releasing(self):
-        self.simulate(inspection=([self.legs[2]]*6, lambda pose, guard: False),
+        self.simulate(inspection=([self.legs[2]]*4, lambda pose, guard: False),
                       dispatch=lambda held: False)
-        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 2, 2, 2, 3, 100, 4, 5])
+        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 2, 3, 100, 4, 5])
+
+    def test_sorted_pick_continues_from_verified_overhead(self):
+        entry = np.zeros(6), self.legs[0][1]
+        self.motion.feedback.at_rest.return_value = entry[1], entry[0]
+        sorter = Mock(entry=entry)
+        def transfer(held):
+            self.pos = 100
+            self.motion.feedback.at_rest.return_value = entry[1], entry[0]
+            return True
+        self.simulate(dispatch=transfer, sorter=sorter, entry=entry)
+        self.assertEqual(self.events, [1, 73, 2])
+
+    def test_sorted_pick_rejects_wrong_overhead(self):
+        entry = np.zeros(6), self.front
+        with self.assertRaises(ValueError):
+            self.simulate(sorter=Mock(), entry=entry)
+        self.assertEqual(self.events, [])
 
     def test_transfer_replaces_original_place(self):
         def transfer(held):
@@ -253,6 +270,32 @@ class TiltExecutionTest(unittest.TestCase):
 
 
 class HandlingSpeedTest(unittest.TestCase):
+    def test_turn_uses_one_cartesian_request_with_midpoint(self):
+        from pick_one import plan_leg
+        motion, cart = Mock(), Mock()
+        reply = motion.wait.return_value
+        reply.error_code.val, reply.fraction = 1, 1.
+        reply.solution = RobotTrajectory()
+        jt = reply.solution.joint_trajectory
+        jt.joint_names = list(JOINTS)
+        for i in range(3):
+            point = JointTrajectoryPoint(positions=[i*.04]*6)
+            point.time_from_start.nanosec = i*100_000_000
+            jt.points.append(point)
+        via, goal = np.eye(4), np.eye(4)
+        via[0,3], goal[1,3] = .09, .12
+        with patch('pick_one.fk_pose', return_value=goal):
+            plan_leg(motion, cart, Mock(), np.zeros(6), goal, .3, .24, bottom=True, via=via)
+        cart.call_async.assert_called_once()
+        req = cart.call_async.call_args.args[0]
+        self.assertTrue(req.avoid_collisions)
+        mid, end = req.waypoints
+        self.assertAlmostEqual(mid.position.x, .09)
+        self.assertAlmostEqual(end.position.y, .12)
+        self.assertAlmostEqual(end.position.z, -.1)
+        t = jt.points[-1].time_from_start
+        self.assertAlmostEqual(t.sec + t.nanosec*1e-9, .24/.225)
+
     def test_handling_limits_for_empty_and_loaded_gripper(self):
         from pick_one import plan_leg
         for jaw, distance, bottom, expected in (
@@ -336,7 +379,7 @@ class AlternativeTest(unittest.TestCase):
         with patch('grasp_planning.candidate', side_effect=fake):
             items = list(alternatives(saved, None, None, None))
         self.assertEqual([(g['axis'], g['depth']) for _, g in items[:2]], [(178, 25), (178, 20)])
-        self.assertEqual({g['depth'] for name, g in items if name == '다른 접촉면'}, {30, 25, 20})
+        self.assertEqual({g['depth'] for name, g in items if name == '다른 접촉면'}, {30, 25, 20, 19, 18})
         items = [(name, g) for name, g in items if g['depth'] == 30]
         self.assertEqual([g['axis'] for _, g in items[:4]], [3, 173, 178, 178])
         offsets = np.array([g['center'] for _, g in items[:4]]) - [100, 0]
@@ -358,7 +401,7 @@ class AlternativeTest(unittest.TestCase):
         saved = dict(closing_yaw_deg=170, top_center_mm=[0, 0, 38.7], tip_center_mm=[0, 0, 18.7])
         with patch('grasp_planning.candidate', return_value=None) as fit:
             self.assertEqual(list(alternatives(saved, None, None, None)), [])
-            self.assertEqual({call.args[3] for call in fit.call_args_list}, {20})
+            self.assertEqual({call.args[3] for call in fit.call_args_list}, {20, 19, 18})
 
     def test_previous_interference_excluded(self):
         from tilt_execute import remaining_choices

@@ -40,6 +40,39 @@ class ConsoleTest(unittest.TestCase):
         self.addCleanup(self.win.deleteLater)
         return self.win
 
+    def test_jaw_buttons_idle_only(self):
+        w = self.window()
+        for key in ui.JAW_ACTIONS:
+            self.assertTrue(w.actions[key].isEnabled())
+            w.actions[key].click()
+            self.assertEqual(w.task, key)
+            self.assertIn(key, self.proc.return_value.start.call_args.args[1])
+            self.assertFalse(w.launch.isEnabled())
+            self.assertFalse(any(b.isEnabled() for b in w.actions.values()))
+            w.finished(0)
+        w.project = True
+        w.controls()
+        for key in ui.JAW_ACTIONS:
+            self.assertFalse(w.actions[key].isEnabled())
+            w.start(key)
+            self.assertIsNone(w.task)
+
+    def test_manual_jaw_commands_once(self):
+        from ui_worker import manual_jaw
+        from unittest.mock import Mock
+        stop = Mock()
+        stop.is_set.return_value = stop.wait.return_value = False
+        for target, before, state, final in [(100, 65, 1, 100), (0, 100, 1, 0), (0, 100, 2, 60)]:
+            send = Mock(side_effect=['0,0,1', f'0,0,{before}', '0'] +
+                        [f'0,0,{state}', f'0,0,{final}']*3)
+            self.assertEqual(manual_jaw(send, stop, target), final)
+            self.assertEqual([c.args[0] for c in send.call_args_list if c.args[0].startswith('Move')],
+                             [f'MoveGripper(1,{target},20,20)'])
+        send = Mock(side_effect=['0,0,1', '0,0,100', TimeoutError()])
+        with self.assertRaises(TimeoutError):
+            manual_jaw(send, stop, 0)
+        self.assertEqual(send.call_count, 3)
+
     def test_show_support(self):
         from unittest.mock import Mock
         w = self.window()

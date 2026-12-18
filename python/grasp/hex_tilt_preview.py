@@ -102,7 +102,7 @@ def saved_grasp(folder, number, config, shapes, others, *, search=False, extra=(
                 yield label,saved
                 saved = None
             else:
-                yield '규격 대향면 정렬',g
+                yield '도형 대향면 정렬',g
         if saved is not None:
             yield label, saved
         yield from alternatives(row['grasp'], shapes[number-1]*1000, others, np.asarray(config['plane']))

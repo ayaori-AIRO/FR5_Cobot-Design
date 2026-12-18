@@ -25,8 +25,35 @@ def rotation(yaw):
     return np.array([[c, s], [-s, c]])
 
 
-def orientations(code):
-    size = SIZES[code]
+def shape_key(item):
+    return item['shape'] if isinstance(item,dict) else item
+
+
+def dimensions(item):
+    key = shape_key(item)
+    if isinstance(item,dict) and key in ('BOX','CYL','HEX'):
+        return tuple(item['size_mm'])
+    return SIZES[key]  # legacy saved placements and simulated inventory
+
+
+def has_geometry(item):
+    if not item:
+        return False
+    if item.get('shape') in SIZES:
+        return True
+    key = item.get('shape')
+    if key not in ('BOX','CYL','HEX'):
+        return False
+    size = np.asarray(item.get('size_mm',[]),float)
+    return (size.shape == (3 if key=='BOX' else 2,) and np.isfinite(size).all()
+            and np.all(size>0) and item.get('pose') in ((0,1) if key=='HEX' else (0,)))
+
+
+def orientations(item):
+    code = shape_key(item)
+    size = dimensions(item)
+    if code=='BOX':
+        return [size]  # keep the measured support face
     if code.startswith('B'):
         return list(dict.fromkeys((min(x,y), max(x,y), h) for x,y,h in permutations(size)))
     d, length = size
@@ -34,8 +61,9 @@ def orientations(code):
         (2*d/math.sqrt(3), d, length), (length, 2*d/math.sqrt(3), d)]
 
 
-def footprint(code, pose=0, contact=False):
-    w, d, _ = orientations(code)[pose]
+def footprint(item, pose=0, contact=False):
+    code = shape_key(item)
+    w, d, _ = orientations(item)[pose]
     if code.startswith('C') or (code.startswith('HEX') and not pose):
         n = 48 if code.startswith('C') else 6
         a = np.arange(n)*2*np.pi/n
@@ -43,6 +71,90 @@ def footprint(code, pose=0, contact=False):
     if contact and code.startswith('HEX'):
         d /= 2
     return np.float32([[-w,-d], [w,-d], [w,d], [-w,d]])/2
+
+
+def box_walls(local, z):
+    """Coordinates are normalized to half widths along the fitted box axes."""
+    low, high = np.percentile(z, [5, 95])
+    sides = local[(z > low + 2) & (z < high - 10)]
+    if len(sides) < 80:
+        return False
+    radius = np.max(abs(sides), axis=1)
+    flat = abs(radius - 1) < .10
+    if flat.mean() < .43:
+        return False
+    # A cylinder also touches four tangent planes, but lacks occupied corners.
+    corners = faces = 0
+    for x in (-1, 1):
+        for y in (-1, 1):
+            corner = (radius <= 1.12) & (sides[:, 0]*x > .75) & (sides[:, 1]*y > .75)
+            corners += int(corner.sum() >= max(4, .0035*len(sides)))
+        for axis in (0, 1):
+            along = sides[:, 1-axis]
+            wall = (abs(sides[:, axis]*x - 1) < .10) & (abs(along) < .75)
+            bins = np.histogram(along[wall], bins=4, range=(-.75, .75))[0]
+            faces += int(np.sum(bins >= 3) >= 3)
+    return corners >= 3 and faces >= 3
+
+
+def measure(points, plane):
+    """Fit free dimensions to the fused surface in mm, independent of stock sizes."""
+    from tilt_geometry import section
+    pts = np.asarray(points,float)
+    if pts.ndim!=2 or pts.shape[1]!=3 or len(pts)<80 or not np.isfinite(pts).all():
+        raise ValueError('형상 측정에 필요한 점군 부족')
+    xy = pts[:,:2]
+    z = pts[:,2]-xy@plane[:2]-1000*plane[2]
+    height = float(np.percentile(z,96))
+    if not np.isfinite(height) or height<=0:
+        raise ValueError('물체 높이 측정 불가')
+
+    def result(key, size, center, yaw, pose=0):
+        row = dict(shape=key, size_mm=list(map(float,size)), center=center.tolist(),
+                   yaw=float(yaw), pose=pose, height=height, method='measured')
+        if not has_geometry(row):
+            raise ValueError('물체 치수 측정 불가')
+        return row
+
+    lying = section(pts,np.asarray(plane))
+    if lying is not None:
+        yaw,flats,length,_,center = lying
+        return result('HEX',(flats,length),center,yaw,1)
+
+    # Compare the measured silhouette over half a turn with each shape's
+    # width profile. Fit scale from the points, never from the catalogue.
+    angles = np.arange(0,180,3)
+    radians = np.deg2rad(angles)
+    axes = np.array([np.cos(radians),np.sin(radians)])
+    lo,hi = np.percentile(xy@axes,[1,99],axis=0)
+    span = hi-lo
+    if np.min(span)<=0:
+        raise ValueError('물체 폭 측정 불가')
+    center = np.linalg.lstsq(axes.T,(hi+lo)/2,rcond=None)[0]
+    # A rectangle has minimum combined width on its two face normals.
+    i = int(np.argmin(span[:30]+span[30:]))
+    pair = [i, i+30]
+    local = (xy@axes[:, pair] - (lo+hi)[pair]/2)*2/span[pair]
+    if span[i]>span[i+30]:
+        i += 30
+    w,d = span[i],span[(i+30)%60]
+    yaw = angles[i]
+    if np.ptp(span)>.19*np.median(span) or box_walls(local, z):
+        return result('BOX',(w,d,height),center,yaw)
+
+    # A regular hexagon has six periodic width maxima along its vertices.
+    phase = (angles[None,:]-angles[:20,None]+30)%60-30
+    profile = np.cos(np.deg2rad(phase))*2/np.sqrt(3)
+    flats = np.median(span/profile,axis=1)
+    error = np.mean(abs(span-profile*flats[:,None]),axis=1)
+    j = int(np.argmin(error))
+    diameter = np.median(span)
+    if error[j] < .75*np.mean(abs(span-diameter)):
+        # Measure across opposing flat faces directly. Trimmed projections
+        # near a vertex systematically underestimate the corner radius.
+        across = np.median(span[(j+10)%20::20])
+        return result('HEX',(across,height),center,angles[j])
+    return result('CYL',(diameter,height),center,0)
 
 
 def lying_profile(xy, z, top):
@@ -288,7 +400,7 @@ def overlap(a,b):
 
 
 def outline(item, contact=False):
-    return np.float32(footprint(item['shape'], item['pose'], contact) @ rotation(item['yaw']) + item['center'])
+    return np.float32(footprint(item, item['pose'], contact) @ rotation(item['yaw']) + item['center'])
 
 
 MIN_MARGIN = 10.  # mm
@@ -298,7 +410,8 @@ MASS_ERROR = .25  # assumed relative uncertainty, not a measured bound
 
 def volume(shape):
     """Relative mass proxy in cubic mm. Label and orientation are irrelevant."""
-    size = SIZES[shape]
+    size = dimensions(shape)
+    shape = shape_key(shape)
     if shape.startswith('B'):
         return math.prod(size)
     d,h = size
@@ -369,7 +482,7 @@ def split_load(parts, loads):
 
 def stack_report(rows, region, measured=None):
     """Top-down reactions. Index by row position, independent of object IDs."""
-    loads = [[(volume(r['shape']),np.asarray(r['center'],float))] for r in rows]
+    loads = [[(volume(r),np.asarray(r['center'],float))] for r in rows]
     report = [None]*len(rows)
     for i in sorted(range(len(rows)),key=lambda k:rows[k]['z'],reverse=True):
         parts = measured if measured is not None and i==len(rows)-1 else contacts(rows,i,region)
@@ -402,10 +515,43 @@ def checked_stack(rows, region, measured=None):
     return report
 
 
-def choices(item, region, placed, *, buffer=False, fixed=False, gap=4.):
+def edge_centers(region, poly):
+    """Translate the footprint up to the actual edges of a convex loading area."""
+    # The four calibrated edges need not form a perfect rectangle. Inset
+    # each by the footprint extent along its own inward-facing normal.
+    corners = np.asarray(region,float)
+    edges = np.roll(corners,-1,axis=0)-corners
+    normals = edges[:,::-1]*[-1,1]
+    normals *= np.sign(np.sum((corners.mean(0)-corners)*normals,axis=1))[:,None]
+    limits = np.sum(corners*normals,axis=1)-(normals@poly.T).min(axis=1)
+    # Round toward the interior when converting the outline to float32.
+    limits += 2*np.spacing(np.float32(np.max(abs(corners))))*np.linalg.norm(normals,axis=1)
+    vertices = []
+    for i in range(len(corners)):
+        pair = [i-1,i]
+        if abs(np.linalg.det(normals[pair]))<1e-9:
+            return
+        xy = np.linalg.solve(normals[pair],limits[pair])
+        if np.any(normals@xy < limits-1e-7):
+            return
+        vertices.append(xy)
+    for a,b in zip(vertices,vertices[1:]+vertices[:1]):
+        length = np.linalg.norm(a-b)
+        yield from np.linspace(a,b,max(1,math.ceil(length/16)),endpoint=False)
+        # Search either end of every edge before moving a full grid cell.
+        for step in (2., 4., 6., 8., 10., 12., 14.):
+            if step < length/2:
+                delta = (b-a)*(step/length)
+                yield a+delta
+                yield b-delta
+
+
+def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject=None):
     """Enumerate ground positions and coplanar support centres, in base XY."""
+    if gap is None:
+        gap = 12. if buffer else 0.
     code, label = item['shape'], item['code']
-    if code not in SIZES or (not buffer and label[:1] not in ('F','N','H')):
+    if not has_geometry(item) or (not buffer and label[:1] not in ('F','N','H')):
         return []
     region = np.float32(region)
     center = region.mean(0)
@@ -423,17 +569,18 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=4.):
     if placed and not buffer:
         checked_stack(placed,region)
     found = []
-    for pose, (_,_,height) in enumerate(orientations(code)):
-        if fixed and pose != item['pose']:
+    for pose, (_,_,height) in enumerate(orientations(item)):
+        if (fixed or "size_mm" in item) and pose != item['pose']:
             continue
         angles = [0] if code.startswith('C') else ([0,30,60,90] if code.startswith('HEX') else [0,90])
         for angle in angles:
             yaw = rect[2]+angle
-            local = footprint(code, pose)@rotation(angle)
+            local = footprint(item, pose)@rotation(angle)
             poly = local@axis
-            bottom = footprint(code, pose, True)@rotation(yaw)
-            lo = bounds.min(0)-local.min(0)+gap+2
-            hi = bounds.max(0)-local.max(0)-gap-2
+            bottom = footprint(item, pose, True)@rotation(yaw)
+            edge_gap = gap+2 if buffer else 0.
+            lo = bounds.min(0)-local.min(0)+edge_gap
+            hi = bounds.max(0)-local.max(0)-edge_gap
             if buffer and np.any(lo>hi):
                 continue
             grid = [np.linspace(a,b,1+math.ceil((b-a)/16)) if a<=b else np.array([(a+b)/2])
@@ -445,34 +592,63 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=4.):
                 grid = [np.unique(np.r_[g,a,b]) for g,a,b in
                         zip(grid,bounds.min(0)+inset,bounds.max(0)-inset)]
             floor = [(xy@axis+center, 0.) for xy in np.array(np.meshgrid(*grid)).reshape(2,-1).T]
-            offsets = np.array([[gap,gap],[gap,-gap],[-gap,gap],[-gap,-gap]])
-            padded = cv2.convexHull(np.float32((poly[:,None,:]+offsets).reshape(-1,2))).reshape(-1,2)
+            if not buffer:
+                floor.extend((xy,0.) for xy in edge_centers(region,poly))
+            if gap:
+                offsets = np.array([[gap,gap],[gap,-gap],[-gap,gap],[-gap,-gap]])
+                padded = cv2.convexHull(np.float32((poly[:,None,:]+offsets).reshape(-1,2))).reshape(-1,2)
+            else:
+                padded = poly
+                # The 16 mm grid can miss a tight fit. Try flush neighbours
+                # in tray coordinates, still subject to overlap and support checks.
+                for _, other, _ in scene:
+                    bounds_xy = (other-center) @ axis.T
+                    low = bounds_xy.min(0)-local.max(0)
+                    high = bounds_xy.max(0)-local.min(0)
+                    mid = (low+high)/2
+                    for dim in (0, 1):
+                        for edge in (low, high):
+                            pos = mid.copy()
+                            pos[dim] = edge[dim]
+                            floor.append((pos@axis+center, 0.))
             for xy,z in sites+floor:
                 shape = np.float32(poly+xy)
-                interior = all(inside(region,pt,gap) for pt in shape)
+                interior = all(inside(region,pt,gap if buffer else 0.) for pt in shape)
+                candidate = dict(item,pose=pose,yaw=yaw,center=xy.tolist(),z=float(z),
+                                 top=float(z+height))
                 if buffer and not interior:
+                    if reject:
+                        reject(candidate, '버퍼 경계 여유 부족')
                     continue
                 if z and any(p['code'].startswith('F') and overlap(shape,other)>0 for p,other,_ in scene):
+                    if reject:
+                        reject(candidate, '취급주의 위 적재 금지')
                     continue
                 # Keep clearance to neighbours along the insertion column.
                 expanded = np.float32(padded+xy)
                 if any(p['top'] > z+1 and overlap(expanded,other)>0 for p,other,_ in scene):
+                    if reject:
+                        reject(candidate, '주변 물체와 삽입 공간 중첩')
                     continue
-                candidate = dict(item,pose=pose,yaw=yaw,center=xy.tolist(),z=float(z),
-                                 top=float(z+height))
                 # Inradius of the centred contact face, including round and hexagonal roofs.
                 fraction,margin = 1., cv2.pointPolygonTest(np.float32(bottom),(0.,0.),True)
                 if z:
                     try:
                         state = checked_stack([*placed,candidate],region)[-1]
-                    except ValueError:
+                    except ValueError as exc:
+                        if reject:
+                            reject(candidate, str(exc))
                         continue
                     fraction,margin = state['fraction'],state['margin']
                 elif not interior:
                     fraction,margin = support_metrics(bottom+xy,[region])
                     if not margin >= MIN_MARGIN:
+                        if reject:
+                            reject(candidate, '바닥 지지 여유 부족')
                         continue
                 if not buffer and margin < MIN_MARGIN:
+                    if reject:
+                        reject(candidate, '접촉면 여유 부족')
                     continue
                 score = (100 if z else 0) - (0 if z else area(shape)*.002) - .065*(z+height)
                 score += .035*np.linalg.norm(xy-center)

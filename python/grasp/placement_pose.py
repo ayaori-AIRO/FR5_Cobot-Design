@@ -3,7 +3,7 @@ import cv2
 import numpy as np
 from scipy.spatial import ConvexHull
 
-from packing import (BOX, SIZES, area, boundary, footprint, orientations,
+from packing import (BOX, dimensions, area, boundary, footprint, orientations,
                      outline, overlap, rotation, checked_stack)
 
 
@@ -21,7 +21,7 @@ def grasp_alignment(item, grasp):
     key, pose, yaw = item['shape'], item['pose'], item['yaw']
     axis = grasp[:2,0]
     closing = float(np.degrees(np.arctan2(axis[1],axis[0])))
-    width, depth, _ = orientations(key)[pose]
+    width, depth, _ = orientations(item)[pose]
     change = 0.
     if key.startswith('C'):
         # The cylinder's plan view is invariant to yaw.
@@ -34,11 +34,11 @@ def grasp_alignment(item, grasp):
         if not pose:
             # Upright vertices lie at multiples of 60 degrees.
             change = angle_difference(closing,yaw+30,60)
-            width = SIZES[key][0]
+            width = dimensions(item)[0]
         elif abs(grasp[2,0]) > .35:
             # Inclined grip on a pair of sloping faces.
             change = angle_difference(closing,yaw+90,180)
-            width = SIZES[key][0]
+            width = dimensions(item)[0]
         elif abs(angle_difference(closing,yaw,180)) < 45:
             change = angle_difference(closing,yaw,180)
         else:
@@ -113,7 +113,7 @@ def top_pose(item, samples):
     """Fit the known contact polygon to trimmed directional extents of the top."""
     xy = samples[:,:2]
     key, pose = item['shape'], item['pose']
-    local = footprint(key,pose,True)
+    local = footprint(item,pose,True)
     angles = np.deg2rad(np.arange(0,180,10))
     axes = np.array([np.cos(angles),np.sin(angles)])
     lo,hi = np.percentile(xy@axes,[1,99],axis=0)
@@ -129,6 +129,15 @@ def top_pose(item, samples):
     best = min(changes,key=lambda a:loss(a)+.01*abs(a))
     require(abs(best)<30,'배치 방향 추정 범위 초과')
     return dict(item,center=center.tolist(),yaw=float(item['yaw']+best))
+
+
+class PartialRoof(ValueError):
+    """A fitted roof with insufficient observed area for committing a placement."""
+
+    def __init__(self, coverage, samples, estimate):
+        super().__init__(f'적재 윗면 위치·면적 불일치 | 확인 {coverage:.1%}, 기준 60%')
+        self.samples = samples
+        self.estimate = estimate
 
 
 def observe_item(item, points, plane, existing=()):
@@ -151,15 +160,18 @@ def observe_item(item, points, plane, existing=()):
     samples = samples[mask(samples,poly,5)]
     require(len(samples)>=30,'적재 윗면 깊이 부족')
     hull = cv2.convexHull(np.float32(samples[:,:2]))
-    require(cv2.intersectConvexConvex(hull,poly)[0] >= .6*area(poly),'적재 윗면 위치·면적 불일치')
+    coverage = cv2.intersectConvexConvex(hull,poly)[0] / area(poly)
     actual = height(samples,plane)
     if item.get('zone') != BOX:
         slope = np.linalg.lstsq(samples[:,:2]-samples[:,:2].mean(0),actual-actual.mean(),rcond=None)[0]
         require(np.linalg.norm(slope)<.10,'배치 기울기 초과')
     shift = float(np.linalg.norm(np.subtract(measured['center'],item['center'])))
     require(shift<=25,'배치 대상 식별 범위 초과')
-    return dict(measured, top=float(np.median(actual)), shift_mm=shift,
-                turn_deg=measured['yaw']-item['yaw'])
+    result = dict(measured, top=float(np.median(actual)), shift_mm=shift,
+                  turn_deg=measured['yaw']-item['yaw'])
+    if coverage < .6:
+        raise PartialRoof(coverage, samples, result)
+    return result
 
 
 def validate_placement(row, existing, config):

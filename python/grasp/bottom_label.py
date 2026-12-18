@@ -72,19 +72,37 @@ def goals(grasp, lift, payload, plane, camera, degrees):
     return poses + poses[-2::-1] + [lift]
 
 
+PRESENT_STEP = 1
+
+
 def transfer_prefix(extra):
     """Stop after restoring orientation. Only a return to source needs the last descent."""
-    require(len(extra) == 6, '바닥면 검사 경로 누락')
+    require(len(extra) == 4, '바닥면 검사 경로 누락')
     return extra[:-1]
 
 
+def turn_gap_mm(swept, obstacles):
+    """Distance from the current load bounds to observed vertical columns (mm).
+
+    A depth point can be the top of a solid stack. Include the space below
+    it, even when the camera cannot see the side facing the carried object.
+    """
+    if not len(obstacles):
+        return np.inf
+    lo, hi = swept.min(axis=0), swept.max(axis=0)
+    dx = np.maximum(0., np.maximum(lo[0]-obstacles[:, 0], obstacles[:, 0]-hi[0]))
+    dy = np.maximum(0., np.maximum(lo[1]-obstacles[:, 1], obstacles[:, 1]-hi[1]))
+    dz = np.maximum(0., lo[2]-obstacles[:, 2])
+    return float(np.sqrt(np.min(dx*dx + dy*dy + dz*dz)))
+
+
 def verify(extra, grasp, plane, payload, others):
-    # During the turn require the whole carried envelope above all obstacles.
+    # Recompute the load bounds at each interpolated pose on both turns.
     # During vertical travel preserve the original footprint and check side gaps.
     from itertools import product
     xyz = np.vstack((payload, support(payload, plane)))
     box = np.array(list(product(*zip(xyz.min(0), xyz.max(0)))))
-    highest = others[:, 2].max() if len(others) else -np.inf
+    required = MARGIN+3
     pieces = list(parts(extra[0][2]))
     for i, (_, _, jaw, tr) in enumerate(extra):
         jt = tr.joint_trajectory
@@ -99,15 +117,18 @@ def verify(extra, grasp, plane, payload, others):
             steps = max(1, int(np.ceil(np.max(abs(end-previous))/.008)))
             for q in np.linspace(previous, end, steps+1)[1:]:
                 pose = flange(q)
-                require(min(clearance(pose, plane, others, pieces)) >= MARGIN+3, '바닥면 검사 중 그리퍼 간섭')
+                require(min(clearance(pose, plane, others, pieces)) >= required, '바닥면 검사 중 그리퍼 간섭')
                 swept = transform(box, grasp, pose)
-                require(np.min(swept[:, 2]-swept[:, :2]@plane[:2]-1000*plane[2]) >= MARGIN+3,
+                require(np.min(swept[:, 2]-swept[:, :2]@plane[:2]-1000*plane[2]) >= required,
                         '바닥면 검사 중 작업대 간섭')
                 if i in (0, len(extra)-1):
                     require(np.max(np.linalg.norm(swept[:, :2]-box[:, :2], axis=1)) <= 3.,
                             '검사 상승 중 수평 이탈')
                 else:
-                    require(swept[:, 2].min() >= highest+MARGIN+3, '바닥면 회전 중 이웃 물체 간섭')
+                    gap = turn_gap_mm(swept, others)
+                    require(gap >= required,
+                            f'바닥면 회전 중 이웃 물체 간섭 | {extra[i][0]} '
+                            f'간격 {gap:.2f} mm, 필요 {required:g} mm')
             previous = end
 
 
@@ -122,11 +143,18 @@ def plan(node, display, legs, payload, others, config, planner=None):
         joints, prev = start, lift
         extra = []
         try:
-            route = goals(grasp, lift, payload, plane, config['camera'], degrees)
-            for label, goal in zip(('검사 높이 상승', '바닥면 회전', '작업대 카메라 제시',
-                                    '바닥면 역회전', '원래 방향 복원', '50 mm 상공 복귀'), route, strict=True):
+            raised, mid, face, back_mid, restored, lowered = goals(
+                grasp, lift, payload, plane, config['camera'], degrees)
+            # Each turn is one Cartesian request. MoveIt times both halves together.
+            route = (('검사 높이 상승', None, raised),
+                     ('작업대 카메라 제시', mid, face),
+                     ('원래 방향 복원', back_mid, restored),
+                     ('50 mm 상공 복귀', None, lowered))
+            for label, via, goal in route:
+                poses = (prev, goal) if via is None else (prev, via, goal)
+                distance = sum(np.linalg.norm(b[:3, 3]-a[:3, 3]) for a,b in zip(poses, poses[1:]))
                 trajectory, joints = plan_leg(planner, planner.cart, planner.fk, joints, goal, jaw,
-                                               np.linalg.norm(goal[:3, 3]-prev[:3, 3]), bottom=True)
+                                               distance, bottom=True, via=via)
                 pose_check(flange(joints), goal)
                 extra.append((label, goal, jaw, trajectory))
                 prev = goal
@@ -163,11 +191,23 @@ def inside_face(hit, mask, depth, rays, origin, face):
     return np.mean((depth[pixels] > 0) & (error < .012)) >= .65
 
 
-def inspect(motion, camera, model, config, face, guard):
+# N0 denotes an observed bare face, never a sticker template.
+UNLABELED = 'N0'
+MIN_BARE_FRAMES = 2
+
+
+def inspect(motion, camera, model, config, face, guard, *, allow_unlabeled=True):
     from scan_labels import sample
     shape = tuple(config['camera']['shape'])
     mask = np.zeros(shape, np.uint8)
-    cv2.fillConvexPoly(mask, np.rint(projected(face, config['camera'])).astype(np.int32), 1)
+    footprint = projected(face, config['camera'])
+    cv2.fillConvexPoly(mask, np.rint(footprint).astype(np.int32), 1)
+    pixels = mask.astype(bool)
+    normal = np.linalg.svd(face-face.mean(0), full_matrices=False)[2][-1]
+    projected_rays = camera.rays[pixels] @ normal
+    offset = (camera.origin - face.mean(0)/1000) @ normal
+    bare_frames = 0
+    possible_label = False
     after = motion.node.get_clock().now().nanoseconds
     deadline = time.monotonic()+3.
     votes = {}
@@ -183,7 +223,14 @@ def inspect(motion, camera, model, config, face, guard):
         image, depth = pair
         frames += 1
         seen = set()
+        # Missing frames or background depth cannot establish that a face is bare.
+        z = depth[pixels]
+        visible = z.size and np.mean((z > 0) & (abs(offset + projected_rays*z) < .012)) >= .65
+        if visible:
+            bare_frames += 1
         for hit in model.detect(image):
+            if cv2.intersectConvexConvex(footprint, np.asarray(hit.quad, np.float32))[0] > 0:
+                possible_label = True
             if hit.label_id in seen or hit.similarity < .82:
                 continue
             if inside_face(hit, mask, depth, camera.rays, camera.origin, face):
@@ -197,6 +244,9 @@ def inspect(motion, camera, model, config, face, guard):
         code, hits = next(iter(votes.items()))
         if len(hits) >= 2:
             result['code'] = code
+    elif allow_unlabeled and not possible_label and bare_frames >= MIN_BARE_FRAMES:
+        result.update(code=UNLABELED, bare_frames=bare_frames)
+        print(f'바닥면 확인 {bare_frames}장 | 라벨 없음 → 일반', flush=True)
     if result['code'] != 'unknown':
         for hits in votes.values():
             best = max(hits, key=lambda h: h['similarity'])
@@ -213,6 +263,8 @@ def record(folder, number, result, *, expected='unknown'):
     if expected == 'conflict':
         row['scan_hits'] = row.get('hits', [])
     row.update(code=result['code'], hits=result['hits'], bottom_frames=result['frames'])
+    if row['code'] == UNLABELED:
+        row['bare_frames'] = result['bare_frames']
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
     tmp.replace(path)

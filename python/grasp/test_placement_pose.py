@@ -1,6 +1,9 @@
 """Offline checks. No live robot or camera."""
+import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import unittest
 
 import numpy as np
@@ -8,7 +11,7 @@ import numpy as np
 from packing import BOX, BUFFER, rotation
 from placement_pose import (carried, confirm_carry, grasp_alignment,
                             observe_item, validate_placement)
-from project_run import Project, rigid
+from project_run import Project, rigid, measure_box_roof, verify_grip
 
 
 def item(shape='B3', **values):
@@ -28,6 +31,81 @@ def cloud(x=0,y=0,yaw=0):
 
 
 CONFIG = dict(plane=[0.,0.,0.],vertices_m=[[-.1,-.1],[.1,-.1],[.1,.1],[-.1,.1]])
+
+
+class TransferFeedbackTest(unittest.TestCase):
+    def setUp(self):
+        self.motion = Mock()
+        self.motion.stop.is_set.return_value = False
+        self.motion.node.get_clock.return_value.now.side_effect = [
+            SimpleNamespace(nanoseconds=n) for n in range(10)]
+        self.read = self.motion.feedback.at_rest
+        self.gap = ValueError('Incomplete FR5 feedback around image')
+        self.send = Mock(side_effect={'GetGripperMotionDone()':'0,0,2',
+                                      'GetGripperCurPosition()':'0,0,70'}.__getitem__)
+
+    def verify(self):
+        row = item(transfer_start=pose(0), alignment=dict(turn=0,expected_mm=None))
+        verify_grip(row, SimpleNamespace(motion=self.motion), self.send, 70)
+
+    def test_fresh_timestamp_and_grip_checks(self):
+        self.read.side_effect = [self.gap, (pose(0), None)]
+        self.verify()
+        self.assertEqual([c.args[0] for c in self.read.call_args_list], [0,1])
+        self.assertEqual(self.send.call_count,8)
+        self.motion.execute_checked.assert_not_called()
+
+    def test_stop_or_slip_aborts_retry(self):
+        self.read.side_effect = self.gap
+        self.send.side_effect = ['0,0,2','0,0,70','0,0,3']
+        with self.assertRaisesRegex(ValueError,'놓침'):
+            self.verify()
+        self.assertEqual(self.read.call_count,1)
+        self.motion.stop.is_set.return_value = True
+        with self.assertRaisesRegex(ValueError,'중단 요청'):
+            self.verify()
+        self.assertEqual(self.read.call_count,1)
+
+    def test_motion_is_not_a_feedback_gap(self):
+        self.read.side_effect = ValueError('Flange moving: wait until stationary')
+        with self.assertRaisesRegex(ValueError,'moving'):
+            self.verify()
+        self.read.assert_called_once()
+
+    def test_timeout_rejects_missing_or_late_feedback(self):
+        for result in (self.gap, (pose(0),None)):
+            self.read.side_effect = [result]
+            with patch('scanning.time.monotonic',side_effect=[0.,0.,0.,8.1]):
+                with self.assertRaisesRegex(ValueError,'8초 초과'):
+                    self.verify()
+
+
+class SceneTest(unittest.TestCase):
+    def setUp(self):
+        self.job = Project.__new__(Project)
+        self.scene = SimpleNamespace(config=CONFIG,plane=np.zeros(3),obstacles=cloud())
+
+    def test_extra_returns_kept_for_collision_checks(self):
+        points = np.vstack((cloud(),cloud(x=60)[:50]+[35,0,-35]))
+        for zone in (BOX,BUFFER):
+            self.job.rows = [item(zone=zone)]
+            self.scene.obstacles = points.copy()
+            self.job.verify_scene(zone,self.scene)
+            np.testing.assert_array_equal(self.scene.obstacles,points)
+
+    def test_hidden_support_requires_observed_upper_item(self):
+        self.job.rows = [item(),item(id=3,z=55.,top=110.,code='N1')]
+        self.scene.obstacles = cloud()+[0,0,55]
+        self.job.verify_scene(BOX,self.scene)
+        self.scene.obstacles = cloud()
+        with self.assertRaisesRegex(ValueError,'#3 실측 누락'):
+            self.job.verify_scene(BOX,self.scene)
+
+    def test_unrelated_stack_cannot_hide_missing_item(self):
+        self.job.rows = [item(center=[-55.,0.]),item(id=3,center=[50.,0.],z=55.,top=110.,code='N1')]
+        self.scene.obstacles = cloud(x=50)+[0,0,55]
+        with self.assertRaisesRegex(ValueError,'#2 실측 누락'):
+            self.job.verify_scene(BOX,self.scene)
 
 
 class PlacementTest(unittest.TestCase):
@@ -159,13 +237,93 @@ class PlacementTest(unittest.TestCase):
                 validate_placement(row,old,CONFIG)
         validate_placement(item(z=55,top=110,code='N1',center=[6,0]),[item()],CONFIG)
 
+    def partial_roofs(self):
+        pts = cloud()
+        center = pts[(abs(pts[:,0])<=19) & (abs(pts[:,1])<=24)]
+        return (np.vstack((center, [[29,0,55],[-29,0,55]])),
+                np.vstack((center, [[0,36,55],[0,-36,55]])))
+
+    def test_commit_merges_complementary_roofs_once(self):
+        job = Project.__new__(Project)
+        job.rows = []
+        job.data = dict(count=0,inflight={'number':2})
+        sorter = SimpleNamespace(box_config=CONFIG,box=None,motion=None)
+        roofs = self.partial_roofs()
+        for pts in roofs:
+            with self.assertRaisesRegex(ValueError,'면적 불일치'):
+                observe_item(item(),pts,np.zeros(3))
+        completed = []
+        def save():
+            if 'inflight' not in job.data:
+                completed.append(job.data['count'])
+        with patch.object(job,'save',side_effect=save), patch('sort_transfer.observe',side_effect=roofs) as read:
+            job.commit(item(),sorter)
+            self.assertEqual(read.call_count,2)
+            self.assertEqual(completed,[1])
+            self.assertEqual(job.data['count'],1)
+            self.assertAlmostEqual(job.rows[0]['top'],55.)
+
+    def test_partial_roof_retry_is_bounded_and_rejects_motion(self):
+        a,b = self.partial_roofs()
+        for frames in ([a]*4, [a,b+[7,0,0]]*2, [a,b+[0,0,4]]*2):
+            with self.assertRaisesRegex(ValueError,'4회 측정 후 중단'):
+                measure_box_roof(item(),np.zeros(3),[],iter(frames).__next__)
+
+    def test_partial_roof_does_not_mask_next_obstacle(self):
+        a,b = self.partial_roofs()
+        with self.assertRaisesRegex(ValueError,'예상 높이 위'):
+            measure_box_roof(item(),np.zeros(3),[],iter([a,b+[0,0,20]]).__next__)
+
+    def test_saved_target_survives_partial_roof_failure(self):
+        job = Project.__new__(Project)
+        job.rows = []
+        job.data = dict(count=0,rows=job.rows,inflight={'number':2})
+        job.preferred = {2:item(center=[-20.,0.])}
+        job.emit = lambda data: None
+        sorter = SimpleNamespace(box_config=CONFIG,box=None,motion=None)
+        with tempfile.TemporaryDirectory() as td:
+            job.path = Path(td)/'packing.json'
+            job.record_target(item())
+            saved = json.loads(job.path.read_text())['inflight']['placement']
+            self.assertEqual(saved['target']['x_mm'],0.)
+            self.assertEqual(saved['preferred']['x_mm'],-20.)
+            with patch('sort_transfer.observe',return_value=self.partial_roofs()[0]):
+                with self.assertRaisesRegex(ValueError,'4회 측정'):
+                    job.commit(item(),sorter)
+            state = json.loads(job.path.read_text())
+            self.assertEqual(state['rows'],[])
+            record = state['inflight']['placement']
+            self.assertNotIn('actual',record)
+            self.assertEqual(len(record['measurements']),4)
+            self.assertTrue(record['measurements'][-1]['partial_reason'])
+
+    def test_hex_angle_noise_rechecks_and_commits_latest_once(self):
+        job = Project.__new__(Project)
+        job.rows = []
+        job.data = dict(count=0, inflight={'number':2})
+        sorter = SimpleNamespace(box_config=CONFIG, box=None, motion=None)
+        target = item('HEX1', pose=1, yaw=30., top=52., code='N5')
+        readings = [dict(target, center=[0., y], yaw=yaw, shift_mm=y, turn_deg=yaw-30)
+                    for y, yaw in [(8.,23.), (10.,17.), (9.,19.)]]
+        with patch.object(job, 'save'), patch('project_run.measure_box_roof',
+                                               side_effect=readings) as read:
+            job.commit(target, sorter)
+        self.assertEqual(read.call_count, 3)
+        self.assertEqual(job.data['count'], 1)
+        self.assertEqual(job.rows[0]['center'], [0.,9.])
+        self.assertEqual(job.rows[0]['yaw'], 19.)
+        record = job.rows[0]['placement']
+        self.assertEqual(record['target']['yaw_deg'], 30.)
+        self.assertEqual(record['actual']['yaw_deg'], 19.)
+        self.assertEqual(len(record['measurements']), 3)
+
     def test_commit_requires_agreement_then_records_actual(self):
         job = Project.__new__(Project)
         job.rows = []
         job.data = dict(count=0,inflight={'number':2})
         sorter = SimpleNamespace(box_config=CONFIG,box=None,motion=None)
         with patch.object(job,'save'), patch('sort_transfer.observe',side_effect=[
-                cloud(9),cloud(15),cloud(9,1,10),cloud(9,2,10)]):
+                cloud(9),cloud(15),cloud(9),cloud(15),cloud(9,1,10),cloud(9,2,10)]):
             with self.assertRaisesRegex(ValueError,'연속 실측'):
                 job.commit(item(),sorter)
             self.assertEqual(job.data['count'],0)
@@ -175,3 +333,7 @@ class PlacementTest(unittest.TestCase):
             self.assertNotIn('inflight',job.data)
             np.testing.assert_allclose(job.rows[0]['center'],[9,2],atol=.2)
             self.assertAlmostEqual(job.rows[0]['yaw'],10,delta=2)
+            record = job.rows[0]['placement']
+            self.assertEqual(record['target']['y_mm'],0.)
+            self.assertAlmostEqual(record['actual']['y_mm'],2.,delta=.2)
+            self.assertAlmostEqual(record['measurements'][-1]['delta']['x_mm'],9.,delta=.2)

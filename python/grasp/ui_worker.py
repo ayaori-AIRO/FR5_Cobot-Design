@@ -138,6 +138,60 @@ def render(folder, output):
         viewer.destroy_window()
 
 
+def manual_jaw(send, stop, target):
+    from pick_one import opening, gripper_state, require
+    require(target in (0, 100), '잘못된 개도')
+    state = gripper_state(send)
+    require(state != 0, 'AG95 동작 중')
+    before = opening(send)
+    if state == 1 and abs(before-target) <= 2:
+        return before
+    require(target == 100 or state != 2, '이미 물체를 파지하고 있습니다.')
+    require(not stop.is_set(), '중단 요청')
+    require(send(f'MoveGripper(1,{target},20,20)') == '0', 'AG95 명령 실패')
+    deadline = time.monotonic()+7
+    stable = []
+    while time.monotonic() < deadline and not stop.wait(.15):
+        state = gripper_state(send)
+        pos = opening(send)
+        reached = state == 1 and abs(pos-target) <= 2
+        contact = target == 0 and state == 2 and 0 < pos < before
+        if reached or contact:
+            stable = (stable+[pos])[-3:]
+            if len(stable) == 3 and max(stable)-min(stable) <= 1:
+                return pos
+        else:
+            stable.clear()
+    raise ValueError('AG95 개폐 결과 미확인 · 현장 확인 필요')
+
+
+def control_jaw(control, target):
+    import rclpy
+    from fairino_msgs.srv import RemoteCmdInterface
+    control.confirm('AG95 수동 개폐')
+    rclpy.init(args=[])
+    node = rclpy.create_node('fr5_ui_gripper')
+    try:
+        client = node.create_client(RemoteCmdInterface, '/fairino_remote_command_service')
+        if not client.wait_for_service(timeout_sec=4.):
+            raise ValueError('그리퍼 서비스 없음 · FR5 드라이버 확인 필요')
+
+        def send(text):
+            if control.stop.is_set():
+                raise ValueError('중단 요청')
+            future = client.call_async(RemoteCmdInterface.Request(cmd_str=text))
+            rclpy.spin_until_future_complete(node, future, timeout_sec=3.)
+            if not future.done():
+                raise ValueError('AG95 응답 지연 · 재전송 없이 중단, 현장 확인 필요')
+            return future.result().cmd_res
+
+        pos = manual_jaw(send, control.stop, target)
+        print(f'AG95 최종 개도 {pos}%', flush=True)
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
 def return_home(control):
     from front_return import plan_home
     from rviz_preview import RvizPreview
@@ -267,12 +321,14 @@ def check_supply(count, control):
 
 
 def main(action, output, source):
-    import reconstruction as rec
     if action == 'review':
+        import reconstruction as rec
         review_copy(Path(source) if source else rec.latest(), output)
         return
     control = Control()
     Thread(target=control.listen, daemon=True).start()
+    if action in ('jaw_open', 'jaw_close'):
+        return control_jaw(control, 100 if action == 'jaw_open' else 0)
     if action == 'supply':
         return check_supply(int(source),control)
     if action == 'simulate':
@@ -305,6 +361,7 @@ def main(action, output, source):
     elif action == 'home':
         return_home(control)
     elif action == 'scan':
+        import reconstruction as rec
         from scanning import ReturnUnverified
         try:
             if source:
