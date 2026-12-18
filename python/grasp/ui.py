@@ -12,7 +12,7 @@ from PyQt5.QtGui import QImage, QPixmap, QIcon, QPainter
 from PyQt5.QtSvg import QSvgRenderer
 from PyQt5.QtWidgets import (QApplication, QLabel, QMainWindow, QWidget, QVBoxLayout,
                              QHBoxLayout, QPushButton, QTabWidget, QTabBar, QComboBox,
-                             QMessageBox, QCheckBox, QProgressBar, QPlainTextEdit, QSizePolicy)
+                             QMessageBox, QCheckBox, QSpinBox, QProgressBar, QPlainTextEdit, QSizePolicy)
 
 HERE = Path(__file__).resolve().parent
 ACTIONS = {'home': '정면 복귀', 'scan': 'SCAN', 'execute': 'EXECUTE'}
@@ -102,7 +102,7 @@ class Feeds(QThread):
             rclpy.init(args=[])
             node = rclpy.create_node('fr5_ui_live')
             try:
-                topics = ['/camera/'+name+'/color/image_raw' for name in ('worktable', 'wrist')]
+                topics = ['/camera/'+name+'/color/image_raw' for name in ('worktable', 'wrist', 'loading_box')]
                 raw, compressed = {}, {}
                 latest = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
                 started = time.monotonic()
@@ -214,6 +214,15 @@ class Console(QMainWindow):
         side.setContentsMargins(14, 21, 14, 12)
         side.setSpacing(15)
         body.addWidget(rail)
+        self.project = False
+        self.state_path = HERE/'result'/'packing.json'
+        self.supply_timer = QTimer(self)
+        self.supply_timer.timeout.connect(self.countdown)
+        self.launch = QPushButton('▶  START')
+        self.launch.setStyleSheet('QPushButton:enabled {background:#61eed1; color:#101318; font-weight:bold; font-size:19px;}')
+        self.launch.clicked.connect(lambda: self.begin())
+        side.addWidget(self.launch)
+        side.setSpacing(7)
         self.actions = {}
         for (key, title), path in zip(ACTIONS.items(), PATHS):
             button = QPushButton(icon(path), '  '+title)
@@ -249,8 +258,20 @@ class Console(QMainWindow):
         cameras = QHBoxLayout(live)
         cameras.setContentsMargins(0, 0, 0, 0)
         cameras.setSpacing(12)
-        self.panes = [Pane('Worktable'), Pane('Wrist')]
+        self.panes = [Pane('Worktable'), Pane('Wrist'), Pane('Loading Box')]
+        self.focused = None
+        self.box_info = QCheckBox('적재 정보')
+        self.box_info.setChecked(True)
+        self.overlay_rows = []
+        self.loading_config = None
+        try:
+            self.loading_config = json.loads((HERE/'config/loading_box_workspace.json').read_text())
+        except (ValueError, OSError):
+            self.box_info.setToolTip('적재함 영역 등록 필요')
         for pane in self.panes:
+            pane.setToolTip('더블클릭으로 확대 또는 3분할 복귀')
+            pane.tag.setAttribute(Qt.WA_TransparentForMouseEvents)
+            pane.mouseDoubleClickEvent = lambda event, p=pane: self.focus_camera(p)
             cameras.addWidget(pane, 1)
             pane.display()
         self.live_status = QLabel('라벨 검사 준비 중')
@@ -297,6 +318,37 @@ class Console(QMainWindow):
                 self.tools.hide()
         area.addWidget(self.panel)
         self.tabs.addTab(results, '3D 결과')
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        bar = QHBoxLayout()
+        # Import packing only after QApplication chooses its platform plugin.
+        # Importing cv2 earlier redirects Qt to OpenCV's bundled xcb.
+        from packing import DEFAULT_TARGET
+        self.target = QSpinBox()
+        self.target.setRange(1, 99)
+        self.target.setValue(DEFAULT_TARGET)
+        self.target.setPrefix('목표  ')
+        self.simulate = QPushButton('모의 적재')
+        self.simulate.clicked.connect(lambda: self.begin(True))
+        self.reset_job = QPushButton('실물 기록 초기화')
+        self.reset_job.clicked.connect(self.reset_project)
+        self.totals = QLabel()
+        for widget in (self.totals,self.target,self.simulate,self.reset_job):
+            bar.addWidget(widget)
+        layout.addLayout(bar)
+        content = QHBoxLayout()
+        self.box_scene = None
+        if self.viewport is not None:
+            self.box_scene = SceneView()
+            content.addWidget(self.box_scene, 1)
+        self.inventory = QPlainTextEdit()
+        self.inventory.setReadOnly(True)
+        content.addWidget(self.inventory)
+        layout.addLayout(content,1)
+        layout.addWidget(QLabel('일반 · 파랑      중량 · 노랑      취급주의 · 빨강      |      높이는 적재함 또는 버퍼 바닥 기준'))
+        self.tabs.addTab(page, '적재 현황')
+        self.show_inventory(json.loads(self.state_path.read_text()) if self.state_path.exists() else {})
+
         self.selector.currentIndexChanged.connect(self.show_result)
         self.sub.currentChanged.connect(self.show_result)
         self.sub.setCurrentIndex(3)
@@ -309,6 +361,8 @@ class Console(QMainWindow):
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         footer.addWidget(self.status, 1)
         footer.addWidget(self.live_status)
+        footer.addWidget(self.box_info)
+        self.box_info.setVisible(not self.review_only)
         self.tabs.currentChanged.connect(self.change_tab)
         self.live_status.setVisible(not self.review_only)
         toggle = QPushButton('작업 로그')
@@ -331,7 +385,13 @@ class Console(QMainWindow):
             self.timer.timeout.connect(self.refresh)
             self.timer.start(33)
 
+    def focus_camera(self, pane):
+        self.focused = None if self.focused is pane else pane
+        for item in self.panes:
+            item.setVisible(self.focused is None or self.focused is item)
+
     def change_tab(self, index):
+        self.box_info.setVisible(index == 0 and not self.review_only)
         self.last_live.clear()
         self.feeds.labels.enabled = index == 0
         self.live_status.setVisible(index == 0 and not self.review_only)
@@ -361,6 +421,12 @@ class Console(QMainWindow):
                 if pane.picture is not None or pane.text() != '영상 수신 중단':
                     pane.display(message='영상 수신 중단')
                 continue
+            if i == 2:
+                if self.box_info.isChecked() and self.loading_config:
+                    from loading_view import overlay
+                    frame = overlay(frame, self.loading_config, self.overlay_rows)
+                pane.display(QPixmap.fromImage(frame))
+                continue
             detected, tracks = labels.results.get(i, (0, ()))
             if age < .5 and now-detected < 1:
                 active += 1
@@ -370,9 +436,106 @@ class Console(QMainWindow):
         status = f'라벨 검사 {active}/2  ·  코드 / 유사도' if labels.initialized else '라벨 검사 준비 중'
         self.live_status.setText('라벨 검사 오류' if labels.error else status)
         self.live_status.setToolTip(labels.error or '일반 N · 중량 H · 취급주의 F')
-        self.connection.setText(f'●  RGB 카메라   {connected}/2')
-        self.connection.setStyleSheet('color:#68f3c9' if connected == 2 else 'color:#efbd7a')
+        self.connection.setText(f'●  RGB 카메라   {connected}/3')
+        self.connection.setStyleSheet('color:#68f3c9' if connected == 3 else 'color:#efbd7a')
         self.connection.setToolTip(self.feeds.error)
+
+    def show_inventory(self, data):
+        from packing import BOX, BUFFER
+        from loading_view import packing_scene
+        rows = data.get('rows', [])
+        sim = data.get('simulation', False)
+        self.overlay_rows = [] if sim else rows + data.get('next', [])
+        packed = [p for p in rows if p['zone']==BOX]
+        held = [p for p in rows if p['zone']==BUFFER]
+        unresolved = sum(p['code'] in ('unknown','conflict') for p in held)
+        mode = '시뮬레이션' if sim else '실물'
+        self.totals.setText(f"{mode}    공급 {data.get('count',0)}/{data.get('target',self.target.value())}    "
+                            f"적재 {len(packed)}    버퍼 {len(held)} (라벨 미확인 {unresolved})    미배치 {len(data.get('pending',[]))}")
+        self.inventory.setPlainText('\n'.join(
+            [f"{p['zone']}  #{p['id']}  {p['shape']}  {p['code']}  {p['top']:.0f} mm" for p in packed+held]
+            + [f"보류  #{p['id']}  {p['shape']}  {p['code']}" for p in data.get('pending',[])]))
+        if self.box_scene is not None and self.loading_config:
+            self.box_scene.data = packing_scene(self.loading_config, packed)
+            self.box_scene.redraw()
+
+    def reset_project(self):
+        if self.task or self.project or self.review_only:
+            return
+        if QMessageBox.question(self,'새 적재 작업','기존 기록을 보관하고 새로 시작할까요? 작업대 외에 버퍼와 적재함이 비어 있어야 합니다.',
+                                QMessageBox.Yes | QMessageBox.No,QMessageBox.No) != QMessageBox.Yes:
+            return
+        if self.state_path.exists():
+            self.state_path.rename(self.state_path.with_name(f'packing_{time.time_ns()}.json'))
+        self.show_inventory(dict(target=self.target.value()))
+
+    def begin(self, simulation=False):
+        if self.review_only or self.task or self.project:
+            return
+        if simulation:
+            self.tabs.setCurrentIndex(2)
+            self.start('simulate', str(self.target.value()))
+            return
+        if self.state_path.exists():
+            state = json.loads(self.state_path.read_text())
+            if state.get('inflight') or state.get('active_scan') or state['count'] >= state['target']:
+                self.report('기존 작업 완료 또는 이송 결과 미확인 | 작업 로그와 현장 확인 후 초기화하세요.')
+                return
+            self.target.setValue(state['target'])
+        else:
+            state = dict(count=0,target=self.target.value(),rows=[])
+        if QMessageBox.warning(self, 'START · 실물 자동 운전',
+                '정면 자세와 그리퍼 개방, 적재함 및 버퍼 상태를 확인하세요.\n'
+                '스캔부터 파지·회전·이송까지 개별 확인 없이 움직입니다.\n'
+                '작업자 이탈, 전체 경로와 비상정지 조작 가능 여부를 확인했습니까?',
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.ready = False
+        self.project = True
+        self.show_inventory(state)
+        self.start('supply', str(min(3,state['target']-state['count'])))
+
+    def countdown(self):
+        import math
+        remaining = max(0,math.ceil(self.resume_at-time.monotonic()))
+        if remaining:
+            self.status.setText(f'{self.required}개 물체 공급 대기 중   ·   {remaining}초')
+            return
+        self.supply_timer.stop()
+        if self.project:
+            self.start('supply',str(self.required))
+
+    def advance(self, task, ok):
+        if not self.project:
+            return
+        if not ok:
+            self.project = False
+            return
+        if task == 'supply':
+            if QMessageBox.question(self, '공급 완료 확인', '공급 수량 확인 완료. 작업자가 이동 범위를 벗어났고 자동 운전을 재개해도 됩니까?',
+                                    QMessageBox.Yes | QMessageBox.No,QMessageBox.No) != QMessageBox.Yes:
+                self.project = False
+                self.report('공급 확인 취소 · 정지')
+                return
+            self.start('scan')
+        elif task == 'scan' and self.ready:
+            self.tabs.setCurrentIndex(0)
+            self.start('execute')
+        elif task == 'execute':
+            data = json.loads(self.state_path.read_text())
+            self.show_inventory(data)
+            left = data['target']-data['count']
+            if left > 0:
+                self.required = min(3,left)
+                self.resume_at = time.monotonic()+15
+                self.supply_timer.start(200)
+                self.countdown()
+            else:
+                self.project = False
+                self.tabs.setCurrentIndex(2)
+                self.report('공급 종료 · 적재 현황에서 버퍼 잔여 수량을 확인하세요.')
+        else:
+            self.project = False
 
     def stage(self, current):
         labels = ['준비', '스캔', '3D 생성', '파지점 계산', '실행 대기']
@@ -389,9 +552,13 @@ class Console(QMainWindow):
 
     def controls(self):
         for key, button in self.actions.items():
-            button.setEnabled(not self.task and not self.review_only and (key != 'execute' or self.ready))
-        self.stop.setVisible(self.task in ACTIONS and not getattr(self, 'rendering', False))
-        self.review.setEnabled(not self.task)
+            button.setEnabled(not self.project and not self.task and not self.review_only and (key != 'execute' or self.ready))
+        idle = not self.task and not self.project
+        self.stop.setVisible(self.project or self.task == 'simulate' or
+                             (self.task in ACTIONS and not getattr(self, 'rendering', False)))
+        self.review.setEnabled(idle)
+        for widget in (self.launch, self.target, self.simulate, self.reset_job):
+            widget.setEnabled(idle and not self.review_only)
 
     def show_result(self):
         index = self.sub.currentIndex()
@@ -448,14 +615,17 @@ class Console(QMainWindow):
             self.ready = False
             self.stage(4)
         else:
-            self.tabs.setCurrentIndex(0)
+            self.tabs.setCurrentIndex(2 if task=='simulate' else 0)
         self.controls()
-        self.report(ACTIONS.get(task, '최근 결과')+' 준비 중')
+        name = {'simulate':'모의 적재','supply':'공급 확인'}.get(task,'최근 결과')
+        self.report(ACTIONS.get(task, name)+' 준비 중')
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
         self.proc.readyReadStandardOutput.connect(self.read)
         self.proc.finished.connect(self.finished)
         self.proc.errorOccurred.connect(self.process_error)
+        if self.project and task == 'execute':
+            (Path(self.output.name)/'project.json').write_text(json.dumps(dict(target=self.target.value())))
         self.proc.start(sys.executable, ['-u', str(HERE/'ui_worker.py'), task,
                                         self.output.name if self.output else '', source])
 
@@ -477,7 +647,9 @@ class Console(QMainWindow):
                     self.report(line)
                 continue
             kind, value = json.loads(line[5:])
-            if kind == 'motion_detail':
+            if kind == 'inventory':
+                self.show_inventory(json.loads(value))
+            elif kind == 'motion_detail':
                 self.motion_detail = value
             elif kind == 'confirm':
                 self.confirm(value)
@@ -519,7 +691,16 @@ class Console(QMainWindow):
             return
         details = ('스캔 당시 물체 배치가 그대로인지 확인하세요. 실시간 배치 재검사는 꺼져 있습니다.'
                    if self.task == 'execute' else '그리퍼가 비어 있고 완전히 열려 있는지 확인하세요.')
-        if self.task == 'execute' and '바닥면' in self.motion_detail:
+        if self.project and (self.task == 'scan' and self.motion_detail == 'scan' or
+                             self.task == 'execute' and self.motion_detail.startswith('분류 이송 |')):
+            self.proc.write((token+'\n').encode())
+            return
+        if self.task == 'execute' and self.motion_detail.startswith('분류 이송'):
+            details = self.motion_detail.split('|')[1].strip()
+            details += '\n남아 있는 물체의 위치와 목적지의 빈 공간을 확인하세요. 작업대 배치 재검사는 꺼져 있습니다.'
+            if '바닥면' in self.motion_detail:
+                details += '\n물체를 회전하는 동안 미끄러짐과 낙하 위험을 확인하세요.'
+        elif self.task == 'execute' and '바닥면' in self.motion_detail:
             details += '\n' + self.motion_detail.split('|')[0] + '\n물체를 들어 돌리는 동안 미끄러짐과 낙하 위험을 확인하세요.'
         if self.task == 'scan':
             details += '\n정면 → 우측 → 오른쪽 라벨 → 상단 → 좌측 → 왼쪽 라벨 → 정면 복귀\n직행이 어려우면 30·60 mm 위를 경유하거나 그 높이에서 촬영합니다.\n복귀 오차가 크면 촬영 정면으로 저속 미세 조정을 한 번 수행합니다.'
@@ -540,6 +721,12 @@ class Console(QMainWindow):
     def cancel(self):
         self.cancelled = True
         self.stop.setEnabled(False)
+        self.supply_timer.stop()
+        if not self.task:
+            self.project = False
+            self.controls()
+            self.report('공급 대기 중단')
+            return
         self.proc.write(b'stop\n')
         self.report('중단 요청 전송 · 정지 상태를 현장에서 확인하세요.')
 
@@ -579,12 +766,13 @@ class Console(QMainWindow):
                 if any('bottom_frames' in row for row in self.panel.rows):
                     self.tabs.setCurrentIndex(1)
                     self.sub.setCurrentIndex(5)
-            self.report(ACTIONS[task]+' 완료')
+            self.report(ACTIONS.get(task, '모의 적재' if task=='simulate' else '공급 확인')+' 완료')
         self.task = None
+        self.advance(task, not self.cancelled and not code and status == QProcess.NormalExit)
         self.controls()
 
     def closeEvent(self, event):
-        if self.task:
+        if self.task or self.project:
             event.ignore()
             self.report('작업 종료 후 창을 닫아주세요.')
             return

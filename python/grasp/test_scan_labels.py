@@ -55,6 +55,20 @@ class LabelTest(unittest.TestCase):
         self.assertTrue(rows[1]['hits'][0]['jpeg'])
         self.assertFalse(rgb.any())
 
+    def test_white_top_weak_h5_does_not_decide_destination(self):
+        model = Mock()
+        hit = detection('H5')
+        hit.similarity = .7002
+        model.detect.return_value = [hit]
+        rgb = np.full((64, 64, 3), 220, np.uint8)
+        obj = SimpleNamespace(pixels=np.s_[30:51, 10:31])
+        for view in ('top', 'label_left', 'worktable'):
+            row, = inspect_labels({view: (None, {0: obj}, rgb)}, [np.zeros(3)], model)
+            self.assertEqual((row['code'], row['hits']), ('unknown', []))
+        hit.similarity = .94
+        row, = inspect_labels({'top': (None, {0: obj}, rgb)}, [np.zeros(3)], model)
+        self.assertEqual(row['code'], 'H5')
+
     def test_live_boxes_do_not_carry_over(self):
         blank = np.zeros((100, 180, 3), np.uint8)
         for label in ('N1', 'H4', 'F5'):

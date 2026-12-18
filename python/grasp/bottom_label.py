@@ -72,6 +72,12 @@ def goals(grasp, lift, payload, plane, camera, degrees):
     return poses + poses[-2::-1] + [lift]
 
 
+def transfer_prefix(extra):
+    """Stop after restoring orientation. Only a return to source needs the last descent."""
+    require(len(extra) == 6, '바닥면 검사 경로 누락')
+    return extra[:-1]
+
+
 def verify(extra, grasp, plane, payload, others):
     # During the turn require the whole carried envelope above all obstacles.
     # During vertical travel preserve the original footprint and check side gaps.
@@ -199,11 +205,13 @@ def inspect(motion, camera, model, config, face, guard):
     return result
 
 
-def record(folder, number, result):
+def record(folder, number, result, *, expected='unknown'):
     path = folder/'labels.json'
     data = json.loads(path.read_text())
     row, = [r for r in data['objects'] if r['id'] == number]
-    require(row['code'] == 'unknown', '검사 중 기존 라벨이 변경되었습니다.')
+    require(row['code'] == expected and expected in ('unknown', 'conflict'), '검사 중 기존 라벨이 변경되었습니다.')
+    if expected == 'conflict':
+        row['scan_hits'] = row.get('hits', [])
     row.update(code=result['code'], hits=result['hits'], bottom_frames=result['frames'])
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))

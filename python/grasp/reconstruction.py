@@ -271,7 +271,11 @@ def reconstruct(folder, *, on_planning=None):
         clouds[index-1] = cloud
         merged += cloud
         surface += mesh
-        report["objects"].append(dict(id=index, points=len(obstacle.points), shape_points=len(cloud.points), triangles=len(mesh.triangles)))
+        from packing import fit
+        dims = fit(np.asarray(cloud.points)*1000, np.asarray(config['plane'])) if len(cloud.points)>=80 else dict(shape='unknown')
+        report["objects"].append(dict(id=index, points=len(obstacle.points), shape_points=len(cloud.points),
+                                      triangles=len(mesh.triangles), spec=dims))
+        print(f"물체 {index} | 규격 {dims['shape']}")
         print(f"물체 {index} | {len(cloud.points)}점, 삼각형 {len(mesh.triangles)}개")
     folder = folder_out
     report["missing_views"] = missing

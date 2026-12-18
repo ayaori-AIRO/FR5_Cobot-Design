@@ -351,7 +351,7 @@ def wait_arrival(motion, target, held_check=None, timeout=3.):
         return
 
 
-def perform(move, send, width):
+def perform(move, send, width, *, dispatch=None):
     require(opening(send) >= 98, 'AG95를 완전히 열고 시작하세요.')
     move(0)
     require(opening(send) >= 98, '접근 중 개도가 변했습니다.')
@@ -363,6 +363,8 @@ def perform(move, send, width):
     for _ in range(10):
         time.sleep(.2)
         check_held(send, held)
+    if dispatch is not None and dispatch(held):
+        return True
     move(3, held)
     check_held(send, held)
     grip(send)
@@ -492,7 +494,7 @@ def run(node, feedback, scene, execute, pick_all=False, *, live_check=False):
         worker.join(timeout=2)
 
 
-def main(argv=None, *, expected_folder=None, confirm=None, stop=None):
+def main(argv=None, *, expected_folder=None, confirm=None, stop=None, project=None):
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument('--all', action='store_true', help='전체 순차 파지 · 누운 육각기둥은 경사 우선, 나머지는 일반 파지')
@@ -503,7 +505,10 @@ def main(argv=None, *, expected_folder=None, confirm=None, stop=None):
     mode.add_argument('--tilt-preview', action='store_true', help='--id로 누운 육각기둥 하나의 경사 우선·복원 파지점 대체 경로 표시')
     mode.add_argument('--tilt-execute', action='store_true', help='--id 한 개 경사 우선·복원 파지점 대체 파지, 경로 표시 후 A 입력 시 실물 실행')
     parser.add_argument('--live-check', action='store_true', help='저장 스캔에 더해 실행 전 카메라로 물체를 재검사')
+    parser.add_argument('--sort', action='store_true', help='EXECUTE 라벨 분류 이송 (--all --execute)')
     args = parser.parse_args(argv)
+    if args.sort and not (args.all and args.execute and not args.live_check):
+        parser.error('--sort는 --all --execute 조합에서 사용하세요.')
     if args.live_check and not (args.execute or args.tilt_execute):
         parser.error('--live-check는 --execute 또는 --tilt-execute와 함께 사용하세요.')
     if args.all and not args.offline and not (args.tilt_execute or args.tilt_preview):
@@ -512,7 +517,7 @@ def main(argv=None, *, expected_folder=None, confirm=None, stop=None):
         if expected_folder is not None:
             require(folder == expected_folder, '최신 스캔이 변경되었습니다. 다시 스캔하세요.')
         run_tilt(folder, None, execute=args.execute, live_check=args.live_check,
-                 confirm=confirm, stop=stop)
+                 confirm=confirm, stop=stop, sorting=args.sort, project=project)
         return
     if args.all and args.offline:
         print('저장된 일반 파지 좌표만 표시합니다. 경사 선택은 --all 미리보기에서 확인하세요.')

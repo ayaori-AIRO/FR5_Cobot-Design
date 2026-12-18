@@ -229,6 +229,43 @@ def review_copy(folder, output):
         render(Path(temp), output)
 
 
+def check_supply(count, control):
+    import scanning as sc
+    from segmentation import segment
+    sc.rclpy.init(args=[])
+    node = sc.rclpy.create_node('fr5_supply_check')
+    try:
+        camera = sc.Camera(node,depth_only=True,queue_size=sc.DEPTH_FRAMES)
+        seen = 0
+        after = node.get_clock().now().nanoseconds
+        start = time.monotonic()
+        frames = []
+        while not control.stop.is_set():
+            sc.rclpy.spin_once(node,timeout_sec=.1)
+            pair = camera.read(after_ns=after)
+            if pair is None:
+                if time.monotonic()-start > 8:
+                    raise ValueError('작업대 깊이 수신 시간 초과')
+                continue
+            start = time.monotonic()
+            after = camera.stamp_ns+1
+            frames.append(pair[1])
+            if len(frames) == sc.DEPTH_FRAMES:
+                config = sc.workspace.load(camera)
+                if not config:
+                    raise ValueError('작업대 영역 설정 확인 필요')
+                _, objects = segment(camera,sc.median_depth(frames),config)
+                frames.clear()
+                print(f'작업대 공급 확인 {len(objects)}/{count}',flush=True)
+                seen = seen+1 if len(objects)==count else 0
+                if seen == 2:
+                    return
+        raise ValueError('공급 대기 취소')
+    finally:
+        node.destroy_node()
+        sc.rclpy.try_shutdown()
+
+
 def main(action, output, source):
     import reconstruction as rec
     if action == 'review':
@@ -236,11 +273,30 @@ def main(action, output, source):
         return
     control = Control()
     Thread(target=control.listen, daemon=True).start()
+    if action == 'supply':
+        return check_supply(int(source),control)
+    if action == 'simulate':
+        from packing_sim import Simulation
+        sim = Simulation(int(source))
+        while sim.count < sim.target:
+            if control.stop.is_set():
+                raise ValueError('모의 적재 중단')
+            event('inventory',json.dumps(sim.step(),ensure_ascii=False))
+            if sim.count < sim.target:
+                for sec in range(15,0,-1):
+                    print(f'모의 공급 대기 · {sec}초',flush=True)
+                    if control.stop.wait(1):
+                        raise ValueError('모의 적재 중단')
+        return
     if action == 'execute':
         import pick_one
+        if output and (output/'project.json').is_file():
+            from project_run import Project
+            control.project = Project(Path(source),json.loads((output/'project.json').read_text())['target'],
+                                      lambda data:event('inventory',json.dumps(data,ensure_ascii=False)))
         try:
-            pick_one.main(['--all', '--execute'], expected_folder=Path(source),
-                          confirm=control.confirm, stop=control.stop)
+            pick_one.main(['--all', '--execute', '--sort'], expected_folder=Path(source),
+                          confirm=control.confirm, stop=control.stop, project=getattr(control,'project',None))
         finally:
             path = Path(source)/'labels.json'
             if output and path.is_file():

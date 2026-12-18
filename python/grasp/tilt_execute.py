@@ -227,7 +227,7 @@ def verify_vertical(folder, goal, model, edges, number, observe, confirm):
 
 
 def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode='경사', *,
-                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None):
+                  confirmed=False, replacement=None, entry=None, return_front=True, inspection=None, dispatch=None):
     validate_legs(legs, return_front=return_front)
     initial = entry if entry is not None else (start, front)
 
@@ -264,6 +264,7 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
             def guard():
                 require(not motion.stop.is_set(), '중단 요청')
                 check_held(send, held)
+            direct = False
             for step, (name, expected, _, path) in enumerate(extra):
                 guard()
                 print(name, flush=True)
@@ -271,8 +272,11 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
                 time.sleep(.4)
                 wait_arrival(motion, expected, guard)
                 if step == 2:
-                    photograph(expected, guard)
+                    direct = photograph(expected, guard) is True and dispatch is not None
                 guard()
+                if direct and step + 1 == len(bottom.transfer_prefix(extra)):
+                    print('바닥면 라벨 확정 | 검사 높이에서 분류 이송', flush=True)
+                    break
         if index in (1, 3):
             # Check the actual flange pose before closing or releasing.
             pose, _ = motion.feedback.at_rest(motion.node.get_clock().now().nanoseconds)
@@ -281,8 +285,11 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
             if held is not None:
                 check_held(send, held)
 
-    perform(move, send, width)
-    if return_front:
+    transferred = perform(move, send, width, dispatch=dispatch)
+    if transferred:
+        ready((start, front))
+        print('분류 이송 및 정면 복귀 완료', flush=True)
+    elif return_front:
         move(5)
         ready((start, front))
         print(f'{mode} 파지, 50 mm 상승, 제자리 놓기 및 정면 복귀 완료')
@@ -310,7 +317,7 @@ def remaining_choices(choices, blocked):
         yield choice, width
 
 
-def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=None):
+def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=None, sorting=False, project=None):
     batch = number is None
     print(folder, '| 전체 자동 선택' if batch else f'| 육각기둥 파지 대상 {number}번', flush=True)
     plane, models, matches = review(folder, number, False, execution=execute, batch=batch)
@@ -318,6 +325,14 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
     require(order and all(matches.get(i) for i in order), '물체 판정 또는 파지 후보 없음')
     config = json.loads((folder/'workspace.json').read_text())
     inspect_ids = bottom.pending(folder, models) if batch else set()
+    if sorting:
+        from sort_transfer import ORIGINAL, Sorter, destination, labels
+        require(batch and execute and not live_check, '분류 실행 모드 오류')
+        order, codes = labels(folder, order)
+        if project is not None:
+            order = project.order(order, codes)
+        inspect_ids.update(i for i in order if codes[i] == 'conflict')
+        print('분류 순서', order, flush=True)
     inspections = {}
     def scene_for(i):
         return np.vstack([np.asarray(unassigned).reshape(-1, 3)*1000,
@@ -350,7 +365,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         pub = RvizPreview(node, stop)
         plans, displays, entries = {}, [], {}
         # Wrist cross-validation needs the saved front viewpoint for every pick.
-        linked = batch and not live_check and len(order) > 1
+        linked = batch and not sorting and not live_check and len(order) > 1
         entry = None
         for i in order:
             return_front = not linked or i == order[-1]
@@ -363,7 +378,8 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             entry = None if return_front else end_state(legs)
             plans[i] = (legs, width, sign)
             displays.append(display)
-        publish_paths(pub, displays)
+        if not sorting:
+            publish_paths(pub, displays)
         for i, (_, width, sign) in plans.items():
             mode = f'{sign*30:+d}° 경사' if sign else '복원 파지점'
             print(f'물체 {i} | {mode} | 예상 폭 {width:.1f} mm')
@@ -378,6 +394,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         motion = Replay(node, feedback)
         if stop is not None:
             motion.stop = stop
+        sorter = Sorter(node, codes, motion, config, start, front, pub, confirm, project=project) if sorting else None
         report_scene_mode(live_check)
         camera = Camera(node, depth_only=True) if live_check else None
         wrist = (Camera(node, "wrist", depth_only=True, queue_size=2*DEPTH_FRAMES)
@@ -403,13 +420,14 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
             if live_check:
                 verify_live(camera, node, config, clouds, (), pending)
-            detail = f'물체 {sorted(inspect_ids)} 바닥면 회전 검사 포함 | ' if inspect_ids else ''
-            answer = (confirm or input)(detail + '전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
-            require(answer.strip().upper() == 'A', '실행 취소')
+            if not sorting:
+                detail = f'물체 {sorted(inspect_ids)} 바닥면 회전 검사 포함 | ' if inspect_ids else ''
+                answer = (confirm or input)(detail + '전체 실물 파지 | 스캔 당시 배치·모든 경로·주변 공간·비상정지 확인 후 A, 취소 Enter: ')
+                require(answer.strip().upper() == 'A', '실행 취소')
 
         planner = None
         completed = []
-        for i in order:
+        for seq, i in enumerate(order):
             legs, width, sign = plans[i]
             entry, return_front = entries[i]
             print(f'물체 {i} 시작 ({len(completed)+1}/{len(order)})', flush=True)
@@ -463,12 +481,39 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                 except cv2.error as exc:
                     print(f'바닥면 영상 처리 실패 | {exc}', flush=True)
                     inspection_result = dict(code='unknown', hits=[], frames=0)
+                return sorting and (project is not None or destination(inspection_result['code']) != ORIGINAL)
+
+            dispatch = None
+            if sorting:
+                if planner is None:
+                    planner = Planner(node)
+                    planner.wait = motion.wait
+                require(not motion.stop.is_set(), '중단 요청')
+                require(np.max(abs(motion.measured()-start)) < .01, '분류 시작 정면 자세 불일치')
+                validate_scene()
+                args = (i, planner, send, plane, models[i], scene_for(i), displays[seq], legs, inspections.get(i, []))
+                if project is None:
+                    transfer = sorter.prepare(*args)
+                else:
+                    try:
+                        transfer = project.prepare(sorter, *args, width)
+                    except ValueError as exc:
+                        if not str(exc).startswith('버퍼 배치 불가') or not project.unload(
+                                sorter, planner, send, np.vstack([scene_for(i),models[i]]), early=True):
+                            raise
+                        transfer = project.prepare(sorter, *args, width)
+
+                def dispatch(held):
+                    require(not motion.stop.is_set(), '중단 요청')
+                    return transfer(inspection_result, held)
 
             blocked = np.empty((0, 3))
             replacement = None
             while True:
                 try:
                     opts = {'inspection': (inspections[i], photograph)} if i in inspections else {}
+                    if dispatch is not None:
+                        opts['dispatch'] = dispatch
                     execute_cycle(motion, send, legs, width, start, front, validate_scene,
                                   mode=f'{sign*30:+d}° 경사' if sign else '수직',
                                   confirmed=batch and replacement is None, replacement=replacement,
@@ -493,10 +538,14 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                     replacement = lambda: publish_paths(pub, [display])
 
             if inspection_result is not None:
-                bottom.record(folder, i, inspection_result)
+                bottom.record(folder, i, inspection_result, expected=codes[i] if sorting else 'unknown')
             completed.append(i)
             pending = pending[1:]
             print('완료한 물체', completed, flush=True)
+        if project is not None:
+            if project.data['count']==project.data['target']:
+                project.unload(sorter,planner,send,np.asarray(unassigned).reshape(-1,3)*1000)
+            project.finish()
         if batch:
             print('전체 물체 처리 및 정면 복귀 완료')
     finally:

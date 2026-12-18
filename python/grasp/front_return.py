@@ -136,5 +136,6 @@ def plan_home(m, camera, pub, config, start, target, *, fine=False):
     display.trajectory_start.joint_state.name = sc.JOINTS
     display.trajectory_start.joint_state.position = start.tolist()
     display.trajectory.append(res.trajectory)
-    pub.publish(display)
+    if pub is not None:
+        pub.publish(display)
     return res.trajectory, verify

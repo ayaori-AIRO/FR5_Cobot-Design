@@ -39,7 +39,7 @@ class TiltExecutionTest(unittest.TestCase):
         self.motion.feedback.at_rest.return_value = self.legs[i][1].copy(), np.zeros(6)
 
     def simulate(self, answer='A', missed=False, dropped=False, blocked=False, return_front=True,
-                 inspection=None):
+                 inspection=None, dispatch=None):
         def send(text):
             if text.startswith('MoveGripper'):
                 self.pos = 100 if ',100,' in text else (0 if missed else 73)
@@ -58,7 +58,7 @@ class TiltExecutionTest(unittest.TestCase):
 
         with patch('builtins.input', return_value=answer), patch('time.sleep'),                 patch('time.monotonic', side_effect=np.arange(0, 100, .2)):
             execute_cycle(self.motion, send, self.legs if return_front else self.legs[:5],
-                          69.2, np.zeros(6), self.front, check, return_front=return_front, inspection=inspection)
+                          69.2, np.zeros(6), self.front, check, return_front=return_front, inspection=inspection, dispatch=dispatch)
 
     def test_bottom_after_lift_before_placement(self):
         def photograph(pose, guard):
@@ -67,6 +67,41 @@ class TiltExecutionTest(unittest.TestCase):
             self.events.append('camera')
         self.simulate(inspection=([self.legs[2]]*6, photograph))
         self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 'camera', 2, 2, 2, 3, 100, 4, 5])
+
+    def test_bottom_resolved_skips_only_final_descent(self):
+        def transfer(held):
+            self.assertEqual(self.pos, held)
+            self.events.append('transfer')
+            self.pos = 100
+            self.motion.feedback.at_rest.return_value = self.front, np.zeros(6)
+            return True
+
+        def photograph(pose, guard):
+            guard()
+            self.events.append('camera')
+            return True
+
+        self.simulate(inspection=([self.legs[2]]*6, photograph), dispatch=transfer)
+        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 'camera', 2, 2, 'transfer'])
+
+    def test_bottom_unknown_completes_descent_before_releasing(self):
+        self.simulate(inspection=([self.legs[2]]*6, lambda pose, guard: False),
+                      dispatch=lambda held: False)
+        self.assertEqual(self.events, [0, 1, 73, 2, 2, 2, 2, 2, 2, 2, 3, 100, 4, 5])
+
+    def test_transfer_replaces_original_place(self):
+        def transfer(held):
+            self.assertEqual(self.pos, held)
+            self.events.append('transfer')
+            self.pos = 100
+            self.motion.feedback.at_rest.return_value = self.front, np.zeros(6)
+            return True
+        self.simulate(dispatch=transfer)
+        self.assertEqual(self.events, [0, 1, 73, 2, 'transfer'])
+
+    def test_unresolved_uses_original_place(self):
+        self.simulate(dispatch=lambda held: False)
+        self.assertEqual(self.events, [0, 1, 73, 2, 3, 100, 4, 5])
 
     def test_complete(self):
         self.simulate()

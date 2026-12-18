@@ -1,11 +1,23 @@
 """Exercise UI gates with no ROS subscriptions or motion worker."""
 import os
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 import ui
 from PyQt5.QtCore import QProcess
+
+
+class StartupTest(unittest.TestCase):
+    def test_ui_import_leaves_qt_plugin_selection_to_pyqt(self):
+        # A fresh interpreter catches cv2 imports hidden by the test runner.
+        subprocess.run([sys.executable, '-c',
+                        'import os, sys, ui; assert "cv2" not in sys.modules; '
+                        'assert not os.getenv("QT_QPA_PLATFORM_PLUGIN_PATH")'],
+                       cwd=ui.HERE, check=True,
+                       env={k:v for k,v in os.environ.items() if k!='QT_QPA_PLATFORM_PLUGIN_PATH'})
 
 
 class ConsoleTest(unittest.TestCase):
@@ -27,6 +39,57 @@ class ConsoleTest(unittest.TestCase):
         self.win = ui.Console(review)
         self.addCleanup(self.win.deleteLater)
         return self.win
+
+    def test_loading_view_expansion_and_independent_status(self):
+        w=self.window()
+        self.assertEqual(len(w.panes),3)
+        pane=w.panes[2]
+        pane.mouseDoubleClickEvent(None)
+        self.assertTrue(w.panes[0].isHidden())
+        pane.mouseDoubleClickEvent(None)
+        self.assertFalse(w.panes[0].isHidden())
+        img=ui.QImage(640,480,ui.QImage.Format_RGB888)
+        img.fill(ui.Qt.black)
+        with patch('ui.time.monotonic',return_value=10):
+            w.feeds.frames[2]=(10,img)
+            w.refresh()
+            self.assertIn('1/3',w.connection.text())
+            self.assertNotEqual(pane.picture.toImage().pixelColor(168,243),img.pixelColor(168,243))
+            w.box_info.setChecked(False)
+            w.refresh()
+            self.assertEqual(pane.picture.toImage().pixelColor(168,243),img.pixelColor(168,243))
+
+    def test_supply_ack_and_stop(self):
+        w=self.window()
+        w.project=True
+        w.start('supply','3')
+        with patch.object(ui.QMessageBox,'question',return_value=ui.QMessageBox.No):
+            w.finished(0)
+        self.assertIsNone(w.task)
+        self.assertFalse(w.project)
+        w.project=True
+        w.required=3
+        w.resume_at=ui.time.monotonic()+15
+        w.countdown()
+        self.assertIn('공급 대기',w.status.text())
+        w.cancel()
+        self.assertFalse(w.project)
+        self.assertFalse(w.supply_timer.isActive())
+
+    def test_project_scan_executes_only_current_scan(self):
+        w=self.window()
+        w.project=True
+        w.start('scan')
+        w.folder='/tmp/synthetic-scan'
+        w.images[3]=ui.QPixmap(10,10)
+        w.finished(0)
+        self.assertEqual(w.task,'execute')
+        self.assertTrue((ui.Path(w.output.name)/'project.json').is_file())
+        w.cancel()
+        w.finished(1)
+        self.assertFalse(w.project)
+        self.assertFalse(w.ready)
+        w.output.cleanup()
 
     def test_delay_indication_then_disconnect_and_recover(self):
         w = self.window()
@@ -183,6 +246,7 @@ class EntryPointTest(unittest.TestCase):
             run.assert_called_once()
             self.assertEqual(run.call_args.args, (Path('/scan'), None))
             self.assertTrue(run.call_args.kwargs['execute'])
+            self.assertTrue(run.call_args.kwargs['sorting'])
             self.assertFalse(run.call_args.kwargs['live_check'])
             self.assertTrue(callable(run.call_args.kwargs['confirm']))
 

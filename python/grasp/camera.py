@@ -1,4 +1,4 @@
-"""Read synchronized worktable color and registered depth, in metres."""
+"""Read synchronized RealSense color and registered depth, in metres."""
 from pathlib import Path
 from collections import deque
 import json
@@ -12,6 +12,7 @@ from sensor_msgs.msg import CameraInfo, Image
 ROOT = Path(__file__).resolve().parents[1]
 CALIBRATION = ROOT / "calibration/worktable/result/result.json"
 FRAME = "worktable_color_optical_frame"
+LOADING_CALIBRATION = ROOT / "calibration/loading_box/result/result.json"
 
 
 DEPTH_FRAMES = 15
@@ -32,11 +33,16 @@ def median_depth(frames):
 
 
 class Camera:
-    def __init__(self, node, name="worktable", *, depth_only=False, queue_size=None):
-        calibration = json.loads(CALIBRATION.read_text())
-        if (calibration["parent"], calibration["child"], calibration["units"]) != ("base_link", FRAME, "m"):
-            raise ValueError("Worktable 보정 좌표계와 단위를 확인하세요.")
-        self.transform = np.asarray(calibration["parent_T_child"])
+    def __init__(self, node, name="worktable", *, depth_only=False, queue_size=None, transform=None):
+        if transform is None:
+            loading = name == "loading_box"
+            path = LOADING_CALIBRATION if loading else CALIBRATION
+            expected = "loading_box_color_optical_frame" if loading else FRAME
+            calibration = json.loads(path.read_text())
+            if (calibration["parent"], calibration["child"], calibration["units"]) != ("base_link", expected, "m"):
+                raise ValueError(f"{path} 보정 좌표계와 단위를 확인하세요.")
+            transform = calibration["parent_T_child"]
+        self.transform = np.asarray(transform)
         self.info = self.signature = None
         self.frame_id = name + "_color_optical_frame"
         self.depth_only = depth_only

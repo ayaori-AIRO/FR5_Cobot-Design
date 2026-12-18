@@ -12,6 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from camera_live.label_camera import DEFAULT_PDF, GROUP_COLORS, LabelDetector, overlaps
 
 
+SINGLE_VIEW_MIN = .82
+
+
+def wrist_hits(model, bgr):
+    # A wrist view can decide the destination from just one frame.
+    return [h for h in model.detect(bgr, wrist=True) if h.similarity >= SINGLE_VIEW_MIN]
+
+
 def detector():
     return LabelDetector(DEFAULT_PDF)
 
@@ -21,7 +29,7 @@ def worktable_hits(model, bgr):
     hits = list(model.detect(bgr))
     stretched = cv2.resize(bgr, None, fx=1., fy=2., interpolation=cv2.INTER_CUBIC)
     for hit in model.detect(stretched):
-        if hit.similarity < .82:
+        if hit.similarity < SINGLE_VIEW_MIN:
             continue
         quad = hit.quad.copy()
         quad[:, 1] = (quad[:, 1]+.5)/2-.5
@@ -108,7 +116,7 @@ def inspect_labels(frames, clouds, model, colors=()):
             ids[obj.pixels] = index+1
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         if name != 'worktable':
-            for hit in model.detect(bgr, wrist=True):
+            for hit in wrist_hits(model, bgr):
                 number = owner(hit, ids)
                 if number is not None:
                     rows[number-1]['hits'].append(sample(bgr, hit, name))
@@ -132,7 +140,7 @@ def inspect_labels(frames, clouds, model, colors=()):
         for key, (hit, image) in best.items():
             number, code = key
             count = counts[key]
-            if len(images) > 1 and count < 2 and hit.similarity < .82:
+            if count < 2 and hit.similarity < SINGLE_VIEW_MIN:
                 print(f'물체 {number} | {code} 단일 저유사도 검출 보류')
                 continue
             record = sample(image, hit, name)

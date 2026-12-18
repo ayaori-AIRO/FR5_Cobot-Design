@@ -84,7 +84,7 @@ class LiveLabels(QThread):
     def run(self):
         try:
             import cv2
-            from scan_labels import detector, worktable_hits
+            from scan_labels import detector, worktable_hits, wrist_hits
             # Keep OpenCV from spawning a second CPU pool alongside ROS and Qt.
             cv2.setNumThreads(1)
             model = detector()
@@ -101,7 +101,7 @@ class LiveLabels(QThread):
                         continue
                     last[i] = stamp
                     bgr = self.bgr(img)
-                    hits = worktable_hits(model, bgr) if i == 0 else model.detect(bgr, wrist=True)
+                    hits = worktable_hits(model, bgr) if i == 0 else wrist_hits(model, bgr)
                     previous = self.results.get(i, (0, ()))[1]
                     self.results[i] = stamp, self.update_tracks(previous, stamp, bgr, hits)
                 self.msleep(5)
