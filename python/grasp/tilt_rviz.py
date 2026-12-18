@@ -144,7 +144,9 @@ def path(planner, start, front, above, target, angle, plane, others, payload, *,
 
 def check_closure(pose, plane, others):
     # The controller requests full closure, even if contact occurs much earlier.
-    gaps = [clearance(pose, plane, others, parts(q)) for q in np.linspace(0., .93, 95)]
+    from tilt_geometry import local_obstacles
+    local = local_obstacles(pose, others)
+    gaps = [clearance(pose, plane, others, parts(q), local=local) for q in np.linspace(0., .93, 95)]
     floor, gap = np.min(gaps, axis=0)
     require(min(floor, gap) >= MARGIN,
             f'전체 개폐 범위 간섭 | 바닥 {floor:.1f} mm, 주변 {gap:.1f} mm')

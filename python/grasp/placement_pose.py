@@ -132,7 +132,7 @@ def top_pose(item, samples):
 
 
 class PartialRoof(ValueError):
-    """A fitted roof with insufficient observed area for committing a placement."""
+    """A fitted roof with insufficient observed area for confirming the support surface."""
 
     def __init__(self, coverage, samples, estimate):
         super().__init__(f'적재 윗면 위치·면적 불일치 | 확인 {coverage:.1%}, 기준 60%')
@@ -185,7 +185,7 @@ def observe_item(item, points, plane, existing=()):
     return result
 
 
-def validate_placement(row, existing, config):
+def validate_placement(row, existing, config, *, post_release=False):
     poly = outline(row)
     region = boundary(config)
     z = row['z']
@@ -195,6 +195,7 @@ def validate_placement(row, existing, config):
             require(overlap(poly,outline(old))<=0,'실측 물체 간섭')
         if old['code'].startswith('F'):
             require(overlap(poly,outline(old))<=0,'취급주의 위 적재 금지')
-    state = checked_stack([*existing,row],region)[-1]
+    state = checked_stack([*existing,row],region,post_release=post_release)[-1]
     print(f"적재함 #{row['id']} | 접촉 비율 {state['fraction']:.1%} · "
           f"합성 중심 검사 여유 {state['margin']:.1f} mm",flush=True)
+    return state['column_margin']

@@ -11,7 +11,7 @@ import numpy as np
 from packing import BOX, BUFFER, rotation
 from placement_pose import (carried, confirm_carry, grasp_alignment,
                             observe_item, validate_placement)
-from project_run import Project, rigid, measure_box_roof, verify_grip
+from project_run import Project, rigid, measure_box_roof, recheck_roofs, verify_grip
 
 
 def item(shape='B3', **values):
@@ -287,9 +287,18 @@ class PlacementTest(unittest.TestCase):
             self.assertEqual(job.data['count'],1)
             self.assertAlmostEqual(job.rows[0]['top'],55.)
 
+    def test_stable_partial_roof_requires_fresh_support_before_stacking(self):
+        a,_ = self.partial_roofs()
+        plane = np.zeros(3)
+        row = measure_box_roof(item(),plane,[],iter([a]*4).__next__)
+        self.assertTrue(row['roof_recheck'])
+        self.assertEqual(recheck_roofs([row],a,plane),{2})
+        self.assertEqual(recheck_roofs([row],cloud(x=7),plane),{2})
+        self.assertEqual(recheck_roofs([row],cloud(),plane),set())
+
     def test_partial_roof_retry_is_bounded_and_rejects_motion(self):
         a,b = self.partial_roofs()
-        for frames in ([a]*4, [a,b+[7,0,0]]*2, [a,b+[0,0,4]]*2):
+        for frames in ([a,b+[7,0,0]]*2, [a,b+[0,0,4]]*2):
             with self.assertRaisesRegex(ValueError,'4회 측정 후 중단'):
                 measure_box_roof(item(),np.zeros(3),[],iter(frames).__next__)
 
@@ -311,7 +320,8 @@ class PlacementTest(unittest.TestCase):
             saved = json.loads(job.path.read_text())['inflight']['placement']
             self.assertEqual(saved['target']['x_mm'],0.)
             self.assertEqual(saved['preferred']['x_mm'],-20.)
-            with patch('sort_transfer.observe',return_value=self.partial_roofs()[0]):
+            a,b = self.partial_roofs()
+            with patch('sort_transfer.observe',side_effect=[a,b+[7,0,0]]*2):
                 with self.assertRaisesRegex(ValueError,'4회 측정'):
                     job.commit(item(),sorter)
             state = json.loads(job.path.read_text())
@@ -320,6 +330,65 @@ class PlacementTest(unittest.TestCase):
             self.assertNotIn('actual',record)
             self.assertEqual(len(record['measurements']),4)
             self.assertTrue(record['measurements'][-1]['partial_reason'])
+
+    def test_low_margin_locks_column_only_after_repeat(self):
+        from packing import boundary, checked_stack, choices, outline
+        job = Project.__new__(Project)
+        base = item(id=1)
+        job.rows = [base]
+        job.data = dict(count=1, inflight={'number':2})
+        sorter = SimpleNamespace(box_config=CONFIG, box=None, motion=None)
+        edge = float(outline(base)[:,0].max())
+        target = item(z=55.,top=110.,code='N0',center=[edge-10,0.])
+        reading = dict(target,center=[edge-6,0.],shift_mm=4.,turn_deg=0.)
+        region = boundary(CONFIG)
+        with self.assertRaises(ValueError):
+            checked_stack([base,reading],region)
+        for x in (edge,edge+1):
+            with self.assertRaises(ValueError):
+                validate_placement(dict(reading,center=[x,0.]),[base],CONFIG,post_release=True)
+        with patch.object(job,'save'),patch('project_run.measure_box_roof',
+                                             side_effect=[reading,reading]) as read:
+            job.commit(target,sorter)
+        self.assertEqual(read.call_count,2)
+        rows = json.loads(json.dumps(job.rows))
+        self.assertTrue(rows[-1]['stack_locked'])
+        self.assertGreater(checked_stack(rows,region)[0]['center'][0],0)
+        with self.assertRaisesRegex(ValueError,'추가 적재 금지'):
+            checked_stack(rows+[dict(target,id=3,z=110.,top=165.)],region)
+        options = choices(item(id=3,code='N0'),region,rows,fixed=True)
+        self.assertTrue(options)
+        self.assertTrue(all(o['z']==0 for o in options))
+
+    def test_negative_uncertainty_margin_locks_after_repeat(self):
+        from packing import boundary, checked_stack, choices
+        job = Project.__new__(Project)
+        job.rows = [item(id=1,center=[88.,0.])]
+        job.data = dict(count=1,inflight={'number':2})
+        sorter = SimpleNamespace(box_config=CONFIG,box=None,motion=None)
+        target = item(z=55.,top=110.,code='N0',center=[88.,0.])
+        valid = dict(target,center=[109.,0.],shift_mm=21.,turn_deg=0.)
+        outside = dict(valid,center=[113.,0.],shift_mm=25.)
+        region = boundary(CONFIG)
+        with self.assertRaises(ValueError):
+            checked_stack(job.rows+[valid],region)
+        with patch.object(job,'save'),patch('project_run.measure_box_roof',
+                                             return_value=outside) as read:
+            with self.assertRaisesRegex(ValueError,'추정 중심'):
+                job.commit(target,sorter)
+            self.assertEqual(read.call_count,4)
+            self.assertEqual(job.data['count'],1)
+        with patch.object(job,'save'),patch('project_run.measure_box_roof',
+                                             side_effect=[valid,outside,valid,valid]) as read:
+            job.commit(target,sorter)
+        self.assertEqual(read.call_count,4)
+        self.assertTrue(job.rows[-1]['stack_locked'])
+        state = checked_stack(job.rows,region)[0]
+        self.assertLess(state['margin'],0)
+        self.assertGreater(state['nominal_margin'],0)
+        options = choices(item(id=3,code='N0'),region,job.rows,fixed=True)
+        self.assertTrue(options)
+        self.assertTrue(all(o['z']==0 for o in options))
 
     def test_hex_angle_noise_rechecks_and_commits_latest_once(self):
         job = Project.__new__(Project)

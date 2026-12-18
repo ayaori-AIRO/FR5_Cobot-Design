@@ -41,11 +41,14 @@ class SortTest(unittest.TestCase):
                             raise ValueError('이송 중 물체 높이 부족')
                     with patch.object(s,'endpoint',return_value=np.zeros(6)), patch.object(
                             s,'plan_leg',side_effect=plan), patch.object(s,'pose_check'), patch.object(
-                            s,'flange'), patch.object(s,'verify_transfer',side_effect=verify), patch.object(
-                            s,'check_closure'), patch.object(s,'animate_jaw'):
+                            s,'flange'), patch.object(s,'verify_transfer',side_effect=verify) as checked, patch.object(
+                            s,'check_closure') as closure, patch.object(s,'animate_jaw') as animate:
                         route = s.build_route(Mock(),s.BOX,scene,np.zeros(3),payload,empty,
                                               np.zeros(6),grasp,display,legs,extra,move,
                                               next_pick=(np.zeros(6),grasp) if isinstance(blocked,str) else None)
+                    closure.assert_called_once()
+                    animate.assert_called_once()
+                    self.assertEqual(sum(call.args[1] == 3 for call in checked.call_args_list), 1)
                     labels = [leg[0] for leg in route.legs]
                     self.assertEqual('이송 경유' in labels, blocked is True)
                     self.assertEqual('적재함 상공 직행' in labels, blocked is not True)
@@ -73,6 +76,30 @@ class SortTest(unittest.TestCase):
         self.assertEqual(motion.execute_checked.call_count,2)
         np.testing.assert_equal(plan.call_args_list[0].args[4],obj.entry[0])
         np.testing.assert_equal(plan.call_args_list[1].args[5],obj.entry[0])
+
+    def test_floor_inspection_checks_both_legs_before_moving(self):
+        start, q = np.ones(6), np.full(6, 2.)
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        motion.measured.side_effect = [start, q]
+        sorter = Mock(entry=(start,np.eye(4)),motion=motion,config={'camera':{}})
+        sorter.fixed.signature = {}
+        area = s.Area(dict(plane=[0,0,0]), np.array([[0.,0,0]]))
+        with patch.object(s,'roof_view',return_value=np.eye(4)), patch.object(
+                s,'plan_leg',return_value=(None,q)), patch.object(s,'flange',return_value=np.eye(4)), patch(
+                'front_return.plan_home',side_effect=[(Mock(),Mock()),ValueError('blocked')]) as plan, patch.object(
+                s,'sampled_poses',return_value=[np.eye(4)]), patch.object(s.collision,'check_pose'), patch.object(
+                s,'clearance',return_value=(100,100)), patch.object(s,'approve'), patch.object(
+                s,'opening',return_value=100), patch.object(s,'gripper_state',return_value=1), patch.object(
+                s,'wait_arrival'), patch.object(s,'wrist_roof') as capture, patch('time.sleep'):
+            self.assertIsNone(s.survey_floor(sorter,Mock(),None,area,[0,0],()))
+            motion.execute_checked.assert_not_called()
+            capture.assert_not_called()
+            plan.side_effect = None
+            plan.return_value = (Mock(),Mock())
+            self.assertIs(s.survey_floor(sorter,Mock(),None,area,[0,0],()),capture.return_value)
+            capture.assert_called_once()
+            self.assertEqual(motion.execute_checked.call_count,2)
 
     def test_direct_path_must_clear_unobserved_buffer(self):
         direct, fallback = Mock(legs=[]), Mock(legs=[])

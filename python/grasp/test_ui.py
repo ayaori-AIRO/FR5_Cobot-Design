@@ -114,7 +114,6 @@ class ConsoleTest(unittest.TestCase):
             self.assertIn('중량 0/5',w.totals.text())
 
             self.assertEqual(w.task, 'scan')
-            self.assertFalse(w.awaiting_supply)
             self.assertFalse(modal.mock_calls)
 
     def test_initial_supply_expired_or_failed_never_scans(self):
@@ -129,36 +128,31 @@ class ConsoleTest(unittest.TestCase):
                 self.assertIsNone(w.task)
                 self.assertFalse(w.project)
 
-    def test_single_start_control_after_supply(self):
+    def test_resupply_countdown_starts_scan(self):
+        w = self.window()
+        w.project = True
+        w.required = 1
+        w.resume_at = ui.time.monotonic()
+        w.supply_timer.start(200)
+        w.countdown()
+        self.assertFalse(w.supply_timer.isActive())
+        self.assertEqual(w.task, 'scan')
+        self.assertIn('1', self.proc.return_value.start.call_args.args[1])
+        self.assertFalse(w.launch.isEnabled())
+
+    def test_stop_during_resupply_prevents_scan(self):
         w = self.window()
         w.project = True
         w.required = 3
-        w.start('supply', '3')
-        w.finished(0)
-        self.assertIn('이탈 확인', w.launch.text())
-        w.launch.click()
-        self.assertEqual(w.task, 'scan')
-        self.assertFalse(w.launch.isEnabled())
-        self.assertFalse(w.awaiting_supply)
-
-    def test_supply_ack_and_stop(self):
-        w=self.window()
-        w.project=True
-        w.start('supply','3')
-        w.required=3
-        with patch.object(ui.QMessageBox,'question') as ask:
-            w.finished(0)
-            ask.assert_not_called()
-        self.assertIsNone(w.task)
-        self.assertTrue(w.awaiting_supply)
-        w.cancel()
-        self.assertFalse(w.awaiting_supply)
-        self.assertFalse(w.project)
-        w.project=True
-        w.resume_at=ui.time.monotonic()+15
+        w.resume_at = ui.time.monotonic() + 15
+        w.supply_timer.start(200)
         w.countdown()
-        self.assertIn('공급 대기',w.status.text())
+        self.assertIsNone(w.task)
+        self.assertIn('공급 대기', w.status.text())
         w.cancel()
+        w.resume_at = ui.time.monotonic()
+        w.countdown()
+        self.assertIsNone(w.task)
         self.assertFalse(w.project)
         self.assertFalse(w.supply_timer.isActive())
 

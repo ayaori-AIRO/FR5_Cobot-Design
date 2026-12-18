@@ -350,6 +350,43 @@ class MeasuredGeometryTest(unittest.TestCase):
 
 
 class LoadingPolicyTest(unittest.TestCase):
+    def test_floor_shadow_requires_confirmed_load(self):
+        from project_run import unresolved_floor
+        transform = np.eye(4)
+        transform[:3,3] = [-.3,0,.6]
+        config = dict(plane=[0,.01,0],camera=dict(transform=transform))
+        row = dict(unit(),zone=BOX,z=0,top=40)
+        floor = np.array([[45.,0,0],[70,0,0],[-45,0,0]])
+        np.testing.assert_equal(unresolved_floor(floor,[row],config),floor)
+        row['placement'] = dict(actual=dict(x_mm=0))
+        np.testing.assert_equal(unresolved_floor(floor,[row],config),floor[1:])
+
+    def test_wrist_floor_keeps_raised_and_unobserved(self):
+        from project_run import merge_floor
+        from sort_transfer import Area
+        cfg = dict(plane=[0,0,0], vertices_m=[[x,y,0] for x,y in
+                   [(-.2,-.2),(.2,-.2),(.2,.2),(-.2,.2)]])
+        scene = Area(cfg,np.array([[0.,0,0],[4,0,0],[0,0,20]]))
+        wrist = np.array([[1.,0,2],[4,0,15],[np.nan,0,0]])
+        np.testing.assert_equal(merge_floor(scene,wrist).obstacles,
+                                [[4,0,0],[0,0,20],[4,0,15]])
+
+    def test_box_floor_uses_payload_clearance_only(self):
+        from sort_transfer import Area
+        cfg = dict(plane=[0,0,0], vertices_m=[[x,y,0] for x,y in
+                   [(-.2,-.2),(.2,-.2),(.2,.2),(-.2,.2)]])
+        job = Project.__new__(Project)
+        job.rows, job.preferred = [], {}
+        item = dict(unit(),z=0,top=40)
+        payload = np.column_stack((outline(item),np.zeros(4)))
+        def available(zone, gap):
+            scene = Area(cfg,np.array([[payload[:,0].max()+gap,0,20]]))
+            with patch('project_run.choices',return_value=[item]), patch('project_run.rank_loading'):
+                return bool(list(job.candidates(item,zone,scene,scene.plane,payload,lambda *_:None)))
+        self.assertTrue(available(BOX,11))
+        self.assertFalse(available(BOX,9))
+        self.assertFalse(available(BUFFER,11))
+
     def test_wrist_projection_and_shadow(self):
         from project_run import needs_wrist
         config = dict(plane=[0,0,0], vertices_m=[[x,y,0] for x,y in
@@ -389,6 +426,31 @@ class LoadingPolicyTest(unittest.TestCase):
             self.assertIn(72,points[:,2])
         with patch.object(job,'verify_scene'), patch('sort_transfer.observe',side_effect=[suspect,roof,suspect]):
             self.assertIn(51,job.box_scene(sorter).obstacles[:,2])
+
+
+    def test_cluster_recheck_keeps_repeat_missing_and_taller_stack(self):
+        from types import SimpleNamespace
+        job = Project.__new__(Project)
+        job.rows = [dict(unit(),zone=BOX,z=0,top=40),
+                    dict(unit(),id=2,zone=BOX,z=40,top=80,center=[60.,0.])]
+        sorter = SimpleNamespace(box=None,box_config=dict(plane=[0,0,0]),motion=None)
+        roof = np.array([[x,0.,40.] for x in range(-30,10)])
+        first = np.vstack((roof, [[x,0,53] for x in (-22,-21,-20,0,1,2,16)], [35,0,80]))
+        last = np.vstack((roof, [1,0,54], [1,0,55]))
+        with tempfile.TemporaryDirectory() as folder, patch.object(job,'verify_scene'), \
+                patch('sort_transfer.observe',side_effect=[first,roof,last]) as observe:
+            job.folder = Path(folder)
+            points = job.box_scene(sorter).obstacles
+            self.assertEqual(observe.call_count,3)
+            self.assertEqual(points[points[:,2]==53,0].tolist(),[0,1,2,16])
+            self.assertIn(80,points[:,2])
+            self.assertNotIn(54,points[:,2])
+            self.assertIn(55,points[:,2])
+            event = json.loads((job.folder/'placement_interference.jsonl').read_text())
+            self.assertEqual(event['count'],7)
+            self.assertEqual(event['cleared'],[True]*3+[False]*4)
+            self.assertEqual(event['xyz_mm'][0],[-22,0,53])
+            self.assertEqual(event['high_roof_counts'][1][-1],[0,0])
 
 
 class LoadingEdgeTest(unittest.TestCase):

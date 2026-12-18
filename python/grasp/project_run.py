@@ -1,5 +1,6 @@
 """Physical batch bookkeeping. A move is counted only after placement."""
 import json
+from route_planning import RouteSearch, diverse, remaining_branches
 from pathlib import Path
 from dataclasses import replace
 from loading_collision import Solid, check_camera_path
@@ -8,7 +9,7 @@ import cv2
 import numpy as np
 
 from packing import (BOX, BUFFER, ROOT, has_geometry, batch, boundary, choices,
-                     outline, priority, rotation, contacts, checked_stack, LEVEL_TOL)
+                     outline, priority, rotation, contacts, checked_stack, LEVEL_TOL, MIN_MARGIN, UnsupportedCenter)
 from pick_one import require
 from placement_pose import (PartialRoof, carried, confirm_carry, height, mask, observe_item,
                             validate_placement)
@@ -19,6 +20,45 @@ RELEASE_GAP_MM = 1.5
 
 class DeferNormal(ValueError):
     """No verified normal placement before pickup."""
+
+
+def unresolved_floor(floor, rows, config):
+    """Keep blocked floor rays unless a verified load lies between camera and floor."""
+    transform = np.asarray(config.get('camera', {}).get('transform'), float)
+    if not len(floor) or transform.shape != (4, 4) or not np.isfinite(transform).all():
+        return floor
+    eye = transform[:3, 3] * 1000
+    plane = np.asarray(config['plane'])
+    h = height(eye[None], plane)[0]
+    for row in rows:
+        if not row.get('placement', {}).get('actual') or not 0 <= row['z'] < row['top'] < h:
+            continue
+        # Project the entire convex solid, including the waist of a lying hex.
+        vertices = Solid(row, plane).xyz
+        scale = h / (h - height(vertices, plane))
+        shadow = eye[:2] + (vertices[:, :2] - eye[:2]) * scale[:, None]
+        floor = floor[~mask(floor, shadow)]
+        if not len(floor):
+            break
+    return floor
+
+
+def merge_floor(scene, wrist):
+    """Use positive floor observations only. Preserve both cameras' raised returns."""
+    from scipy.spatial import cKDTree
+    wrist = wrist[np.isfinite(wrist).all(axis=1)]
+    wrist = wrist[mask(wrist, boundary(scene.config), 40)]
+    levels = height(wrist, scene.plane)
+    clear = wrist[abs(levels) < 10]
+    points = scene.obstacles
+    missing = abs(height(points, scene.plane)) < 1e-6
+    if len(clear):
+        missing[missing] = cKDTree(clear[:, :2]).query(points[missing, :2])[0] <= 1.5
+    else:
+        missing[:] = False
+    raised = wrist[levels >= 10]
+    print(f'손목 바닥 확인 | 누락 해소 {missing.sum()}점, 돌출 관측 {len(raised)}점', flush=True)
+    return replace(scene, obstacles=np.vstack((points[~missing], raised)))
 
 
 def needs_wrist(row, existing, config):
@@ -127,10 +167,31 @@ def measure_box_roof(row, plane, previous, capture, on_partial=None):
                 return found
             except PartialRoof as error:
                 reason = f'통합 {len(partials)}회 | {error}'
+                if (attempt == attempts and row.get('zone') == BOX
+                        and all(same_placement(error.estimate, part.estimate) for part in partials)):
+                    print(f"적재함 #{row['id']} | {reason} | 위치·높이 일치, 추가 적재 전 윗면 재확인",
+                          flush=True)
+                    return dict(error.estimate, roof_recheck=True)
         if attempt < attempts:
             print(f"적재함 #{row['id']} | {reason} | 새 깊이 영상 재측정 {attempt}/{attempts-1}",
                   flush=True)
     raise ValueError(f'{reason} | {attempts}회 측정 후 중단')
+
+
+def recheck_roofs(existing, points, plane):
+    """Re-evaluate provisional roofs once per fresh destination survey."""
+    unavailable = set()
+    for row in existing:
+        if not row.get('roof_recheck'):
+            continue
+        others = [other for other in existing if other['id'] != row['id']]
+        try:
+            found = observe_item(row, points, plane, others)
+            require(same_placement(found, row), '윗면 위치·높이·방향 변경')
+        except ValueError as error:
+            unavailable.add(row['id'])
+            print(f"적재함 #{row['id']} | 윗면 재확인 실패 | {error} | 다른 위치 탐색", flush=True)
+    return unavailable
 
 
 def measured_support(existing, candidate, region, points, levels):
@@ -263,17 +324,34 @@ class Project:
         # recover_floor projects unobserved rays onto the floor. These are
         # unavailable support cells, not physical walls outside the footprint.
         shadows = abs(levels) < 1e-6
+        measured = points[~shadows]
+        unknown = points[shadows]
+        if zone == BOX:
+            unknown = unresolved_floor(unknown, self.in_zone(BOX), scene.config)
+            count = int(shadows.sum()) - len(unknown)
+            if count:
+                print(f'적재함 바닥 | 실측 적재물에 가린 {count}점 기록 반영, 미확인 {len(unknown)}점 유지', flush=True)
+
+        def overhead(goal, poly, gap, reason):
+            hits = (levels > goal['z'] + 6) & mask(points, poly, gap)
+            if not hits.any():
+                return False
+            reject(dict(goal, interference=points[hits]), reason)
+            return True
+
         def blocked(poly, gap):
             if zone == BUFFER:
                 return '바닥 점유 또는 깊이 누락' if mask(points, poly, gap).any() else None
-            if mask(points[~shadows], poly, gap).any():
+            if mask(measured, poly, gap).any():
                 return '바닥 주변 실측 장애물'
-            if mask(points[shadows], poly).any():
+            if mask(unknown, poly).any():
                 return '접지 영역 내 깊이 누락 또는 가림'
             return None
 
+        existing = self.in_zone(zone)
+        unavailable = recheck_roofs(existing, points, scene.plane) if zone == BOX else set()
         tried = []
-        for p in plans:
+        for p in diverse(plans) if zone == BOX else plans:
             xy = np.asarray(p['center'])
             poly = outline(p)
             separation = 15 if zone == BUFFER else (5 if p['z'] else 1.9)
@@ -281,15 +359,18 @@ class Project:
                 reject(p, '근접 후보 중복')
                 continue
             if not p['z']:
-                reason = blocked(poly,12)
+                reason = blocked(poly, 12 if zone == BUFFER else 0)
                 if reason:
                     reject(p, reason)
                     continue
             else:
-                if np.any((levels>p['z']+6) & mask(points,poly,8)):
-                    reject(p, '적재 높이 위 간섭')
+                if overhead(p, poly, 8, '적재 높이 위 간섭'):
                     continue
-                if not measured_support(self.in_zone(BOX),p,region,points,levels):
+                if unavailable and any(existing[j]['id'] in unavailable
+                                       for j in contacts([*existing,p],len(existing),region)):
+                    reject(p, '윗면 재확인 미통과')
+                    continue
+                if not measured_support(existing,p,region,points,levels):
                     reject(p, '실측 지지면 부족')
                     continue
             offered = False
@@ -311,18 +392,19 @@ class Project:
                 if not p['z'] and (reason := blocked(hull,10)):
                     reject(goal, '이송 물체 외곽 | '+reason)
                     continue
-                if p['z'] and np.any(mask(points,hull,10) & (levels>p['z']+6)):
-                    reject(goal, '이송 물체 외곽 간섭')
+                if p['z'] and overhead(goal, hull, 10, '이송 물체 외곽 간섭'):
                     continue
                 if not offered:
                     tried.append((xy,p['yaw']))
                     offered = True
                 yield move,goal
 
-    def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra, *, bypass=False):
+    def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra, *, bypass=False, search=None):
         from sort_transfer import build_route, BufferSurveyNeeded, verify_pick_solids
         from bottom_label import transfer_prefix, verify
         from tilt_execute import recheck
+        if search is None:
+            search = RouteSearch(sorter.motion.stop)
         item, payload, alignment, estimate = carried(item,legs[1][1],payload)
         start_pose = transfer_prefix(extra)[-1][1] if extra else legs[2][1]
         if estimate['turn']:
@@ -340,6 +422,9 @@ class Project:
                              center_mm=list(map(float, candidate['center'])),
                              z_mm=float(candidate['z']), yaw_deg=float(candidate['yaw']),
                              selected=selected, reason=reason)
+                if 'interference' in candidate:
+                    hits = candidate['interference']
+                    event.update(hit_count=len(hits), hit_xyz_mm=hits.tolist())
                 stream.write(json.dumps(event, ensure_ascii=False) + '\n')
 
             error = '빈 공간 또는 지지면 부족'
@@ -361,7 +446,7 @@ class Project:
                     attempts += 1
                     route = build_route(planner,zone,area,plane,payload,others,sorter.start,sorter.front,
                                         display,legs,extra,move,bypass=bypass,buffer_region=region,
-                                        next_pick=sorter.next_pick)
+                                        next_pick=sorter.next_pick, search=search)
                     if bypass:
                         print('버퍼 우회 경로 확인 | 손목 촬영 생략',flush=True)
                     row = annotated(dict(goal,wrist_check=wrist),scene.config)
@@ -436,27 +521,47 @@ class Project:
                 row, plane, previous, capture,
                 on_partial=log_measurement)
             log_measurement(found)
-            validate_placement(found,previous,config)
-            return found
-        actual = measure()
-        if actual['shift_mm']>5 or abs(actual['turn_deg'])>5:
-            # Compare consecutive observations, not the route target.
-            # Only the latest validated pose becomes the next planning input.
-            for attempt in range(2, 5):
+            margin = validate_placement(found,previous,config,post_release=True)
+            return dict(found, support_margin_mm=margin)
+        actual = None
+        low_margin = False
+        for attempt in range(1,5):
+            try:
                 latest = measure()
-                if same_placement(actual, latest):
-                    actual = latest
-                    break
+            except UnsupportedCenter as exc:
+                # An invalid observation breaks the consecutive pair.
+                actual = None
+                low_margin = True
+                if attempt == 4:
+                    raise
+                print(f"적재함 {exc} | 정지 상태 재측정 {attempt+1}/4",flush=True)
+                continue
+            margin = latest['support_margin_mm']
+            low_margin |= margin < MIN_MARGIN
+            if low_margin:
+                print(f"적재함 #{row['id']} 기둥 보수적 여유 {margin:.2f} mm | "
+                      f"추정 중심 지지면 내부 | 측정 {attempt}/4",flush=True)
+            if attempt == 1 and not (low_margin or latest['shift_mm']>5 or abs(latest['turn_deg'])>5):
+                actual = latest
+                break
+            if actual is not None and same_placement(actual,latest):
+                actual = latest
+                print(f"적재함 #{row['id']} 실측 위치 반영 | {pose_text(placement_pose(actual))}",
+                      flush=True)
+                break
+            diff = '연속 유효 측정 부족'
+            if actual is not None:
                 delta_xy = np.linalg.norm(np.subtract(latest['center'], actual['center']))
                 diff = (f"중심 {delta_xy:.1f} mm · 높이 {abs(latest['top']-actual['top']):.1f} mm"
                         f" · 방향 {abs(latest['yaw']-actual['yaw']):.1f}°")
-                if attempt == 4:
-                    raise ValueError(f'적재함 연속 실측 불일치 | 4회 측정 | {diff}')
-                print(f"적재함 #{row['id']} 연속 실측 차이 | {diff} | 재측정 {attempt+1}/4",
-                      flush=True)
-                actual = latest
-            print(f"적재함 #{row['id']} 실측 위치 반영 | {pose_text(placement_pose(actual))}",
-                  flush=True)
+            if attempt == 4:
+                raise ValueError(f'적재함 연속 실측 불일치 | 4회 측정 | {diff}')
+            print(f"적재함 #{row['id']} | {diff} | 재측정 {attempt+1}/4",flush=True)
+            actual = latest
+        if low_margin:
+            actual['stack_locked'] = True
+            print(f"적재함 #{row['id']} 연속 실측 확인 | 지지 여유 기준 미달 관측 · "
+                  "해당 기둥 추가 적재 금지 | 다른 위치 탐색", flush=True)
         record['actual'] = placement_pose(actual)
         return annotated(actual,config)
 
@@ -494,7 +599,11 @@ class Project:
         from sort_transfer import Area, survey, approve, BufferSurveyNeeded
         item = self.items[number]
         require(bool(extra)==(priority(item)==0), '검사 경로와 라벨 불일치')
-        branches = ['H','N','F'] if extra else [item['code'][0]]
+        branches = (remaining_branches(self.data.get('target'), self.rows, self.items.values())
+                    if extra else [item['code'][0]])
+        require(bool(branches), '남은 공급 라벨 없음 | 적재 기록 확인 필요')
+        if extra:
+            print(f"바닥 검사 전 계획 분기 | {', '.join(branches)}", flush=True)
         from tilt_execute import recheck
 
         # START begins with an empty buffer. Box deliveries do not change it,
@@ -504,10 +613,42 @@ class Project:
                 and all(row.get('zone') == BOX for row in self.rows)):
             print('버퍼 보관 기록 0개 | 손목 촬영 생략', flush=True)
             sorter.buffer = Area(self.configs[BUFFER], np.empty((0, 3)))
+        inspected = False
+        wrist = None
+
+        def read_box():
+            nonlocal inspected, wrist
+            from sort_transfer import survey_floor
+            box = self.box_scene(sorter)
+            if wrist is not None:
+                return merge_floor(box, wrist)
+            if (inspected or branches == ['F'] or not len(box.obstacles)
+                    or not np.any(abs(height(box.obstacles, box.plane)) < 1e-6)):
+                return box
+            cargo, envelope, _, _ = carried(item, legs[1][1], payload)
+            missing = []
+
+            def rejected(candidate, reason):
+                if not missing and '접지 영역 내 깊이 누락' in reason:
+                    missing.append(candidate)
+
+            for kind in branches:
+                if kind == 'F':
+                    continue
+                missing.clear()
+                options = self.candidates(dict(cargo, code=kind), BOX, box, plane, envelope, rejected)
+                if next(options, None) is None and missing:
+                    inspected = True
+                    wrist = survey_floor(sorter, planner, send, box, missing[0]['center'], self.solids())
+                    if wrist is not None:
+                        return merge_floor(box, wrist)
+                    break
+            return box
+
         routes = {}
         if sorter.buffer is None and not extra and branches[0] in ('H','N'):
-            # No command is issued until the complete bypass is verified.
-            box = self.box_scene(sorter)
+            # Verify the bypass before pickup.
+            box = read_box()
             recheck(legs,plane,payload,np.vstack((others,box.obstacles)))
             try:
                 routes[branches[0]] = self.plan(item,planner,BOX,box,plane,payload,
@@ -524,7 +665,7 @@ class Project:
                 sorter.buffer = survey(sorter.motion,sorter.pub,sorter.confirm,send,sorter.fixed,
                                        sorter.config,sorter.wrist,sorter.start,sorter.front,
                                        connection=(sorter,legs,display),solids=self.solids())
-            box = self.box_scene(sorter)
+            box = read_box()
             self.verify_scene(BUFFER,sorter.buffer)
             zones = {BOX:box,BUFFER:sorter.buffer}
             scene_points = np.vstack((others, box.obstacles, sorter.buffer.obstacles))
@@ -532,6 +673,7 @@ class Project:
             if extra:
                 from bottom_label import verify
                 verify(extra, legs[1][1], plane, payload, scene_points)
+            search = RouteSearch(sorter.motion.stop)
             for kind in branches:
                 if kind=='F':
                     targets = [BUFFER]
@@ -546,8 +688,9 @@ class Project:
                         if zone==BUFFER and BUFFER in routes:
                             plan = routes[BUFFER]
                         else:
-                            plan = self.plan(dict(item,code=kind),planner,zone,scene,plane,payload,
-                                             surrounding,sorter,display,legs,extra)
+                            with search.measure(kind, zone):
+                                plan = self.plan(dict(item,code=kind),planner,zone,scene,plane,payload,
+                                                 surrounding,sorter,display,legs,extra,search=search)
                         routes[kind] = plan
                         if zone==BUFFER:
                             routes[BUFFER] = plan
@@ -557,6 +700,13 @@ class Project:
                             raise
                         print(f'적재함 보류 | {exc} | 버퍼 검토',flush=True)
             if extra:
+                # Conflicting reads still need a destination after all F items are accounted for.
+                if BUFFER not in routes:
+                    surrounding = np.vstack([others, zones[BOX].obstacles])
+                    with search.measure('미확인', BUFFER):
+                        routes[BUFFER] = self.plan(dict(item, code='unknown'), planner, BUFFER,
+                                                   zones[BUFFER], plane, payload, surrounding,
+                                                   sorter, display, legs, extra, search=search)
                 routes['?'] = routes[BUFFER]
         for route,row in {id(r):r for r in routes.values()}.values():
             self.preview(row if extra else dict(row,code=item['code']))
@@ -567,6 +717,7 @@ class Project:
         def dispatch(result,held):
             code = item['code'] if result is None else result['code']
             branch = code[0] if code not in ('unknown','conflict') else '?'
+            require(branch in routes, f'바닥 검사 결과 {code} | 사전 계획에 없는 라벨, 공급 수량 확인 필요')
             route,row = routes[branch]
             row = dict(row,code=code,width=width)
             self.record_target(row)
@@ -595,31 +746,51 @@ class Project:
             return original
         pts = original.obstacles
         levels = height(pts,original.plane)
-        suspects = []
+        # Compare each sample to the highest nearby recorded roof only.
+        tops = np.full(len(pts), -np.inf)
+        owners = np.zeros(len(pts), dtype=int)
         for row in rows:
-            high = pts[(levels > row['top']+6) & mask(pts,outline(row),12)]
-            if len(high):
-                counts = cKDTree(high).query_ball_point(high,5,return_length=True)
-                suspects.extend((pt,row['top']) for pt in high[counts < 3])
-        if not suspects:
+            near = mask(pts, outline(row), 12) & (row['top'] > tops)
+            tops[near] = row['top']
+            owners[near] = row['id']
+        indices = np.flatnonzero(np.isfinite(tops) & (levels > tops + 6))
+        if not len(indices):
             return original
-        print('적재함 윗면 고립점 | 새 깊이 15장씩 두 번 확인',flush=True)
-        retained = [pts]
+        suspects = pts[indices]
+        print(f'적재함 윗면 간섭 의심 {len(indices)}점 | 새 깊이 15장씩 두 번 확인', flush=True)
+        clear = np.ones(len(indices), dtype=bool)
+        readings = []
+        observations = []
         for _ in range(2):
             fresh = read().obstacles
-            # Preserve newly seen obstacles without counting repeated returns as extra support.
-            novel = cKDTree(np.vstack(retained)).query(fresh)[0] > 1.
-            retained.append(fresh[novel])
-            tree = cKDTree(fresh[:,:2])
-            for point,top in suspects:
-                local = fresh[tree.query_ball_point(point[:2],5)]
-                delta = height(local,original.plane)-top
-                if np.any(delta>6) or np.count_nonzero(abs(delta)<5)<3:
-                    return replace(original, obstacles=np.vstack(retained))
-        # Only the isolated returns contradicted twice may be removed.
-        remove = np.zeros(len(pts),bool)
-        remove[cKDTree(pts).query([pt for pt,_ in suspects])[1]] = True
-        return replace(original, obstacles=np.vstack([pts[~remove], *retained[1:]]))
+            observations.append(fresh)
+            fresh_levels = height(fresh, original.plane)
+            tree = cKDTree(fresh[:, :2])
+            neighbors = tree.query_ball_point(suspects[:, :2], 5)
+            counts = []
+            for i, local in enumerate(neighbors):
+                delta = fresh_levels[local] - tops[indices[i]]
+                high = np.count_nonzero(delta > 6)
+                roof = np.count_nonzero(abs(delta) < 5)
+                counts.append([high, roof])
+                clear[i] &= high == 0 and roof >= 3
+            readings.append(counts)
+
+        # A missing return alone never clears a point. Keep new obstacles from either pass.
+        keep = np.ones(len(pts), dtype=bool)
+        keep[indices[clear]] = False
+        retained = pts[keep]
+        for fresh in observations:
+            novel = cKDTree(retained).query(fresh)[0] > 1.
+            retained = np.vstack((retained, fresh[novel]))
+        if getattr(self, 'folder', None) is not None:
+            event = dict(count=len(indices), xyz_mm=suspects.tolist(),
+                         support_ids=owners[indices].tolist(), top_mm=tops[indices].tolist(),
+                         high_roof_counts=readings, cleared=clear.tolist())
+            with (self.folder / 'placement_interference.jsonl').open('a', encoding='utf-8') as stream:
+                print(json.dumps(event, ensure_ascii=False), file=stream)
+        print(f'적재함 윗면 재측정 | 제외 {clear.sum()}점, 유지 {(~clear).sum()}점', flush=True)
+        return replace(original, obstacles=retained)
 
     def verify_scene(self,zone,scene):
         """Verify recorded items without discarding obstacles used for routing."""

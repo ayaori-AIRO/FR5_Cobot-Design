@@ -7,6 +7,7 @@ from threading import Thread
 
 import numpy as np
 import rclpy
+from route_planning import PartialPathError
 from rviz_preview import RvizPreview
 from fairino_msgs.srv import RemoteCmdInterface
 from geometry_msgs.msg import Pose
@@ -352,8 +353,11 @@ def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False
     req.start_state.joint_state.position = [*joints.tolist(), float(angle)]
     reply = motion.wait(cart.call_async(req), 12.)
     jt = reply.solution.joint_trajectory
-    require(reply.error_code.val == 1 and reply.fraction >= .999999 and len(jt.points) >= 2
-            and set(jt.joint_names) == set(JOINTS), f'직선 경로 실패 {reply.fraction:.3f}')
+    require(reply.error_code.val == 1, f'MoveIt 직선 경로 응답 오류 {reply.error_code.val}')
+    require(0 <= reply.fraction <= 1, 'MoveIt 직선 경로 비율 오류')
+    if reply.fraction < .999999:
+        raise PartialPathError(f'직선 경로 실패 {reply.fraction:.3f}')
+    require(len(jt.points) >= 2 and set(jt.joint_names) == set(JOINTS), '직선 경로 관절 정보 오류')
     path = np.array([p.positions for p in jt.points])[:, [jt.joint_names.index(j) for j in JOINTS]]
     times = np.array([p.time_from_start.sec+p.time_from_start.nanosec*1e-9 for p in jt.points])
     require(np.isfinite(path).all() and np.max(abs(path[0]-joints)) < .005

@@ -172,13 +172,18 @@ def parts(q, *, source=vertices):
         yield p*[-1, -1, 1]
 
 
-def clearance(pose, plane, obstacles, pieces):
+def local_obstacles(pose, obstacles):
+    local = (obstacles-pose[:3, 3]*1000) @ pose[:3, :3]
+    return local[np.all(np.abs(local) < [183, 135, 302], axis=1)]
+
+
+def clearance(pose, plane, obstacles, pieces, *, local=None):
     """Lowest vertex over the plane and nearest point to part-local bounding boxes."""
     rotation = pose[:3, :3]
     pos = pose[:3, 3]*1000
     normal = np.r_[-plane[:2], 1.]
-    local = (obstacles-pos) @ rotation
-    local = local[np.all(np.abs(local) < [183, 135, 302], axis=1)]
+    if local is None:
+        local = local_obstacles(pose, obstacles)
     floor, gap = np.inf, 100.  # neighbor distances capped at 100 mm
     for p in pieces:
         floor = min(floor, (p @ (rotation.T @ normal)).min()+pos@normal-1000*plane[2])

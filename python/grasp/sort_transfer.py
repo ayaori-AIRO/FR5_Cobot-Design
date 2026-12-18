@@ -427,16 +427,21 @@ def check_buffer_bypass(region, legs, grasp, payload):
 
 
 def build_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
-                move, *, bypass=False, buffer_region=None, next_pick=None):
+                move, *, bypass=False, buffer_region=None, next_pick=None, search=None):
+    from route_planning import RouteSearch
+    if search is None:
+        search = RouteSearch()
     # Only plan alternatives here. deliver() sends the selected route once.
     require(not bypass or buffer_region is not None, '버퍼 우회 검사 영역 누락')
     modes = (True, False) if name == BOX else (False,)
+    # One placement and one immutable scene only. Never share with another move.
+    verified = set()
     for direct in modes:
         for target in ((next_pick, None) if next_pick is not None else (None,)):
             try:
                 result = _plan_route(planner, name, area, plane, payload, others, start, front,
                                      display, legs, extra, move, bypass=bypass, direct=direct,
-                                     next_pick=target)
+                                     next_pick=target, search=search, verified=verified)
                 if bypass:
                     load = np.vstack((payload, bottom_label.support(payload, plane)))
                     check_buffer_bypass(buffer_region, [*legs[:3], *result.legs], legs[1][1], load)
@@ -453,7 +458,7 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
 
 
 def _plan_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
-                move, *, bypass, direct, next_pick):
+                move, *, bypass, direct, next_pick, search, verified):
     grasp = legs[1][1]
     support = bottom_label.support(payload, plane)
     src_z = np.min(support[:,2])/1000
@@ -483,12 +488,13 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
     route = poses_for(move, legs, transit_z, src_z, front, bypass=bypass)
     if next_pick is not None:
         route[7] = trial[7]
-    collision.check_opening("배치 개방", route[3][1], area.solids)
-    check_closure(route[3][1], area.plane, obstacles)
+    # The drop pose is independent of the cruise height and return path.
+    if 'opening' not in verified:
+        collision.check_opening("배치 개방", route[3][1], area.solids)
+        check_closure(route[3][1], area.plane, obstacles)
+        verified.add('opening')
     # Keep canonical stage indices for clearance checks, even without the ascent.
     first = 1 if prefix and transit_z == restored_z else 0
-    preview = deepcopy(display)
-    del preview.trajectory[3+len(prefix):]
     transfers = []
     after_release = np.vstack((obstacles, placed))
     steps = list(enumerate(route[first:], start=first))
@@ -500,15 +506,28 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
         if direct and index == 2:
             label = '적재함 상공 직행'
         angle = legs[2][2] if index <= 3 else 0.
-        tr, joints = plan_leg(planner, planner.cart, planner.fk, joints, goal, angle,
-                              np.linalg.norm(prev[:3,3]-goal[:3,3]), transit=index in (1, 2) or index >= 5)
+        distance = np.linalg.norm(prev[:3,3]-goal[:3,3])
+        transit = index in (1, 2) or index >= 5
+        key = (index, label, tuple(joints), tuple(goal.flat), angle, distance, transit)
+        tr, joints = search.leg(plan_leg, planner, joints, goal, angle, distance, transit=transit)
         pose_check(flange(joints), goal)
         leg = (label, goal, angle, tr)
-        # The initial retreat follows the original approach in reverse.
-        scene = after_release if index >= 5 else obstacles
-        verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load,
-                        area.solids, area.released)
+        if key not in verified:
+            scene = after_release if index >= 5 else obstacles
+            verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load,
+                            area.solids, area.released)
+            verified.add(key)
         transfers.append(leg)
+        if index == 3:
+            release = len(transfers)-1
+        prev = goal
+    if next_pick is None:
+        require(np.max(abs(joints-start)) < .008, '이송 후 정면 관절 불일치')
+    else:
+        require(np.max(abs(joints-next_pick[0])) < .005, '다음 파지 시작 관절 불일치')
+    preview = deepcopy(display)
+    del preview.trajectory[3+len(prefix):]
+    for step, (_, goal, angle, tr) in enumerate(transfers):
         copy = deepcopy(tr)
         jt = copy.joint_trajectory
         jt.joint_names.append(JAW)
@@ -517,15 +536,9 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
             for field in (p.velocities, p.accelerations, p.effort):
                 if field:
                     field.append(0.)
-        if index == 3:
-            release = len(transfers)-1
+        if step == release:
             animate_jaw(jt, angle, 0., goal, area.plane, obstacles)
         preview.trajectory.append(copy)
-        prev = goal
-    if next_pick is None:
-        require(np.max(abs(joints-start)) < .008, '이송 후 정면 관절 불일치')
-    else:
-        require(np.max(abs(joints-next_pick[0])) < .005, '다음 파지 시작 관절 불일치')
     return Route(name, transfers, preview, obstacles, area.plane, placed, release=release, arrival=next_pick)
 
 
@@ -622,6 +635,68 @@ def observe_buffer(wrist, saved, motion, frames):
     return points
 
 
+def run_survey(motion, send, fixed, config, display, checks, start, q, goal, front, capture):
+    error = None
+    for idx, target in enumerate((goal, front)):
+        require(np.max(abs(motion.measured()-(q if idx else start))) < .01, '촬영 출발 자세 불일치')
+        checks[idx]()
+        require(fixed.signature == config['camera'], '작업대 보정 변경 | 다시 스캔하세요.')
+        require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
+        require(not motion.stop.is_set(), '중단 요청')
+        motion.execute_checked(display.trajectory[idx])
+        time.sleep(.5)
+        wait_arrival(motion, target)
+        if not idx:
+            try:
+                obstacles = capture()
+            except ValueError as exc:
+                # Finish only the approved empty return when sensing fails.
+                error = exc
+    if error is not None:
+        raise error
+    return obstacles
+
+
+def survey_floor(sorter, planner, send, box, center, solids):
+    """Inspect a missing loading footprint before pickup, returning to the same joints."""
+    from front_return import plan_home
+    from scanning import DisplayTrajectory
+    motion = sorter.motion
+    start, front = sorter.entry if sorter.entry is not None else (sorter.start, sorter.front)
+    floor = height(box.plane, np.asarray(center))
+    top = max([0.] + [s.hi[2] - floor for s in solids])
+    goal = roof_view(dict(center=center, top=top), box.plane)
+    display = DisplayTrajectory()
+    display.trajectory_start.joint_state.name = JOINTS
+    display.trajectory_start.joint_state.position = start.tolist()
+    checks = []
+    pieces = list(parts(0.))
+    model = collision.tool_model(pieces)
+    tree = collision.camera_tree(box.obstacles)
+    try:
+        _, q = plan_leg(planner, planner.cart, planner.fk, start, goal, 0.,
+                        np.linalg.norm(front[:3,3]-goal[:3,3]), transit=True)
+        pose_check(flange(q), goal)
+        for a, b in ((start, q), (q, start)):
+            tr, check = plan_home(motion, sorter.fixed, None, sorter.config, a, b, scan_speed=True)
+            previous = None
+            for pose in sampled_poses(tr):
+                collision.check_pose('적재함 촬영', pose, solids, model, tree=tree, previous=previous)
+                require(min(clearance(pose, box.plane, box.obstacles, pieces)) >= MARGIN,
+                        '적재함 촬영 그리퍼 간섭')
+                previous = pose
+            display.trajectory.append(tr)
+            checks.append(check)
+    except ValueError as exc:
+        require(not motion.stop.is_set(), '중단 요청')
+        print(f'손목 바닥 촬영 경로 제외 | {exc}', flush=True)
+        return None
+    sorter.pub.publish(display)
+    approve(sorter.confirm, '빈 그리퍼로 적재함 바닥을 촬영한 뒤 출발 자세로 복귀합니다.')
+    return run_survey(motion, send, sorter.fixed, sorter.config, display, checks, start, q,
+                      goal, front, lambda: wrist_roof(sorter.wrist, motion, goal))
+
+
 def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, frames=None,
            connection=None, solids=()):
     """Preview the empty-gripper round trip before taking the wrist depth sample."""
@@ -642,7 +717,6 @@ def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, fr
             checks.append(check)
         return display, checks
 
-    error = None
     if connection is not None and connection[0].entry is not None:
         sorter, legs, previous = connection
         try:
@@ -661,23 +735,8 @@ def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, fr
         display, checks = round_trip(start)
     pub.publish(display)
     approve(confirm, '빈 그리퍼로 버퍼 촬영 자세까지 이동한 뒤 출발 자세로 복귀합니다. 버퍼 위쪽 이동 공간을 확인하세요.')
-    for idx, target in enumerate((goal, front)):
-        require(np.max(abs(motion.measured()-(q if idx else start))) < .01, '버퍼 촬영 출발 자세 불일치')
-        checks[idx]()
-        require(fixed.signature == config['camera'], '작업대 보정 변경 | 다시 스캔하세요.')
-        require(opening(send) >= 98 and gripper_state(send) == 1, 'AG95 완전 열림 필요')
-        require(not motion.stop.is_set(), '중단 요청')
-        motion.execute_checked(display.trajectory[idx])
-        time.sleep(.5)
-        wait_arrival(motion, target)
-        if not idx:
-            try:
-                obstacles = observe_buffer(wrist, saved, motion, frames)
-            except ValueError as exc:
-                # Finish only the approved empty return when sensing fails.
-                error = exc
-    if error is not None:
-        raise error
+    obstacles = run_survey(motion, send, fixed, config, display, checks, start, q, goal, front,
+                           lambda: observe_buffer(wrist, saved, motion, frames))
     return Area(saved, obstacles)
 
 

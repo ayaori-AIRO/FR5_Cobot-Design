@@ -222,8 +222,7 @@ class Console(QMainWindow):
         self.supply_timer.timeout.connect(self.countdown)
         self.launch = QPushButton('▶  START')
         self.launch.setStyleSheet('QPushButton:enabled {background:#61eed1; color:#101318; font-weight:bold; font-size:19px;}')
-        self.awaiting_supply = False
-        self.launch.clicked.connect(lambda: self.resume_supply() if self.awaiting_supply else self.begin())
+        self.launch.clicked.connect(self.begin)
         self.launch.setToolTip('정면 자세, 그리퍼 개방, 이동 경로와 비상정지를 확인하세요. START를 누르면 공급 수량 확인 후 자동으로 움직입니다.')
         side.addWidget(self.launch)
         side.addWidget(QLabel('작업자 이탈 확인 후 시작'))
@@ -480,7 +479,8 @@ class Console(QMainWindow):
                       for k,name,target in [('N','일반',12),('H','중량',5),('F','취급주의',5)]]
             self.totals.setText(self.totals.text()+'    '+' · '.join(counts))
         self.inventory.setPlainText('\n'.join(
-            [f"{p['zone']}  #{p['id']}  {p['shape']}  {p['code']}  {p['top']:.0f} mm" for p in packed+held]
+            [f"{p['zone']}  #{p['id']}  {p['shape']}  {p['code']}  {p['top']:.0f} mm"
+             + (" · 추가 적재 금지" if p.get("stack_locked") else "") for p in packed+held]
             + [f"보류  #{p['id']}  {p['shape']}  {p['code']}" for p in data.get('pending',[])]))
         if self.box_scene is not None and self.loading_config:
             self.box_scene.data = packing_scene(self.loading_config, packed, show_support)
@@ -518,20 +518,15 @@ class Console(QMainWindow):
         self.initial_deadline = time.monotonic() + 10
         self.start('initial_supply', str(self.required))
 
-    def resume_supply(self):
-        if self.project and not self.task and self.awaiting_supply:
-            self.awaiting_supply = False
-            self.start('scan', str(self.required))
-
     def countdown(self):
         import math
         remaining = max(0,math.ceil(self.resume_at-time.monotonic()))
         if remaining:
-            self.status.setText(f'{self.required}개 물체 공급 대기 중   ·   {remaining}초')
+            self.status.setText(f'{self.required}개 물체 공급 대기 중   ·   {remaining}초 후 자동 스캔')
             return
         self.supply_timer.stop()
         if self.project:
-            self.start('supply',str(self.required))
+            self.start('scan', str(self.required))
 
     def advance(self, task, ok):
         if not self.project:
@@ -545,9 +540,6 @@ class Console(QMainWindow):
                 self.report('최초 공급 확인 지연 · 작업자 이탈 확인 후 START를 다시 누르세요.')
                 return
             self.start('scan', str(self.required))
-        elif task == 'supply':
-            self.report('자동 운전 대기 · 정면 자세, 그리퍼 개방, 적재함·버퍼, 경로, 작업자 이탈 및 비상정지 확인 후 계속')
-            self.awaiting_supply = True
         elif task == 'scan' and self.ready:
             self.tabs.setCurrentIndex(0)
             self.start('execute')
@@ -587,9 +579,7 @@ class Console(QMainWindow):
         self.stop.setVisible(self.project or self.task == 'simulate' or
                              (self.task in self.actions and not getattr(self, 'rendering', False)))
         self.review.setEnabled(idle)
-        self.launch.setText('▶  이탈 확인 · 계속' if self.awaiting_supply else '▶  START')
-        self.launch.setEnabled((idle or (self.awaiting_supply and self.project and not self.task))
-                               and not self.review_only)
+        self.launch.setEnabled(idle and not self.review_only)
         for widget in (self.target, self.simulate, self.reset_job):
             widget.setEnabled(idle and not self.review_only)
 
@@ -652,7 +642,7 @@ class Console(QMainWindow):
         else:
             self.tabs.setCurrentIndex(2 if task=='simulate' else 0)
         self.controls()
-        name = {'simulate':'모의 적재','initial_supply':'최초 공급 확인','supply':'공급 확인'}.get(task,'최근 결과')
+        name = {'simulate':'모의 적재','initial_supply':'최초 공급 확인'}.get(task,'최근 결과')
         self.report(ACTION_NAMES.get(task, name)+' 준비 중')
         self.proc = QProcess(self)
         self.proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -763,7 +753,6 @@ class Console(QMainWindow):
                 self.cancel()
 
     def cancel(self):
-        self.awaiting_supply = False
         self.cancelled = True
         self.stop.setEnabled(False)
         self.supply_timer.stop()

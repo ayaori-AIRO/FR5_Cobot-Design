@@ -499,16 +499,47 @@ def stack_report(rows, region, measured=None):
         worst = weights[:,None]*np.where(distance<MIN_MARGIN,1+MASS_ERROR,1-MASS_ERROR)
         margin = float(np.min((worst*distance).sum(0)/worst.sum(0)))
         fraction = sum(area(p) for p in parts.values())/area(outline(rows[i],True))
-        report[i] = dict(center=center,margin=margin,hull=hull,parts=parts,fraction=fraction)
-        if rows[i]['z'] and margin>=MIN_MARGIN:
+        nominal = float(np.min(np.average(distance,axis=0,weights=weights)))
+        report[i] = dict(center=center,margin=margin,nominal_margin=nominal,
+                         hull=hull,parts=parts,fraction=fraction)
+        if rows[i]['z'] and nominal>0:
             for j,transmitted in split_load(parts,loads[i]):
                 loads[j].extend(transmitted)
     return report
 
 
-def checked_stack(rows, region, measured=None):
+class UnsupportedCenter(ValueError):
+    pass
+
+
+def checked_stack(rows, region, measured=None, *, post_release=False):
     report = stack_report(rows,region,measured)
-    for row,state in zip(rows,report):
+    # Rows are appended in placement order. A bridge may load several bases.
+    bases, columns = {}, {}
+    for i in sorted(range(len(rows)), key=lambda j: rows[j]['z']):
+        columns[i] = {i}
+        if rows[i]['z']:
+            for j in report[i]['parts']:
+                columns[i].update(columns[j])
+        bases[i] = (set().union(*(bases[j] for j in report[i]['parts']))
+                    if rows[i]['z'] else {i})
+    locked, released = set(), set()
+    for i,(row,state) in enumerate(zip(rows,report)):
+        if bases[i] & locked or any(
+                old.get('stack_locked') and overlap(outline(old),outline(row))>0
+                for old in rows[:i]):
+            raise ValueError(f"#{row.get('id','?')} 추가 적재 금지 기둥과 중첩")
+        if row.get('stack_locked'):
+            locked.update(bases[i])
+        if row.get('stack_locked') or (post_release and i==len(rows)-1):
+            released.update(columns[i])
+    for i,(row,state) in enumerate(zip(rows,report)):
+        state['column_margin'] = min(report[j]['margin'] for j in columns[i])
+        if i in released:
+            if not state['nominal_margin'] > 0:
+                raise UnsupportedCenter(f"#{row.get('id','?')} 추정 중심 지지 여유 부족 | "
+                                        f"{state['nominal_margin']:.2f} mm")
+            continue
         if not state['margin'] >= MIN_MARGIN:
             raise ValueError(f"#{row.get('id','?')} 합성 중심 지지 여유 부족 | "
                              f"{state['margin']:.1f} mm / 기준 {MIN_MARGIN:g} mm")
