@@ -97,7 +97,10 @@ class Project:
                 and self.folder.name not in self.data['scans'], '이전 이송 상태 또는 스캔 중복 확인 필요')
         self.specs = {r['id']:r['spec'] for r in json.loads((self.folder/'reconstruction.json').read_text())['objects']}
         require(len(self.specs)==min(3,target-self.data['count']), '공급 수량 변경 | 다시 스캔하세요.')
-        require(all(s['shape'] in SIZES for s in self.specs.values()), '규격 미확인 | 다시 스캔하세요.')
+        for number, spec in self.specs.items():
+            if spec['shape'] not in SIZES:
+                detail = f"후보 {spec['candidate']} · 오차 {spec['error']} · 점수 차이 {spec['separation']}" if 'candidate' in spec else '치수 후보 없음'
+                raise ValueError(f'물체 {number} 규격 미확인 | {detail} | 다시 스캔하세요.')
         self.configs = {zone:json.loads((ROOT/'config'/f'{key}_workspace.json').read_text())
                         for zone,key in ((BOX,'loading_box'),(BUFFER,'buffer'))}
         require(self.data.get('areas',self.configs)==self.configs,'영역 설정 변경 | 기존 작업과 대조 필요')

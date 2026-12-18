@@ -123,10 +123,33 @@ def fit(points, plane):
     if not trials:
         return dict(shape='unknown', height=round(top,1))
     score,code,pose,yaw,center = min(trials, key=lambda v:v[0])
+    # Axis-aligned extents alone can tie a cylinder with a similarly sized
+    # box. Compare the change in width with rotation, independent of bias
+    # in the absolute depth scale. Require a well sampled side wall too.
+    close = {t[1][0] for t in trials if t[0]-score < .7}
+    evidence = {}
+    if close == {'B', 'C'} and score <= 11 and len(mid) >= 180:
+        angles = np.deg2rad(np.arange(0,180,10))
+        axes = np.array([np.cos(angles),np.sin(angles)])
+        widths = np.ptp(np.percentile(xy@axes,[1,99],axis=0),axis=0)
+        walls = np.ptp(np.percentile(mid@axes,[1,99],axis=0),axis=0)
+        if (np.ptp(widths) <= .06*np.median(widths)
+                and np.ptp(walls) <= .08*np.median(walls)
+                and abs(np.median(walls)-np.median(widths)) <= 4):
+            def rescore(trial):
+                value,key,index,angle,origin = trial
+                if key.startswith('B'):
+                    expected = np.ptp(footprint(key,index)@rotation(angle)@axes,axis=0)
+                    value += float(np.median(abs((widths-widths.mean())-(expected-expected.mean()))))
+                return value,key,index,angle,origin
+            trials = [rescore(t) for t in trials]
+            score,code,pose,yaw,center = min(trials, key=lambda v:v[0])
+            evidence = dict(method='angular_width', width_range_mm=[
+                round(float(widths.min()),2),round(float(widths.max()),2)])
     other = min((t[0] for t in trials if t[1]!=code), default=100.)
     return dict(shape=code if score <= 11 and other-score >= .7 else 'unknown',
                 candidate=code, pose=pose, yaw=yaw, center=center.tolist(),
-                height=round(top,1), error=round(score,2), separation=round(other-score,2))
+                height=round(top,1), error=round(score,2), separation=round(other-score,2), **evidence)
 
 
 def inside(poly, xy, margin=0):

@@ -34,6 +34,15 @@ class GeometryTest(unittest.TestCase):
             estimate=fit(cloud,np.zeros(3))
             self.assertEqual(estimate['shape'],key,(key,estimate))
 
+    def test_round_side_wall_breaks_c2_b4_tie(self):
+        angles = np.deg2rad(np.arange(360))
+        xy = np.column_stack((np.cos(angles),np.sin(angles)))*34
+        points = np.vstack([np.column_stack((xy,np.full(len(xy),z))) for z in range(6,65,2)])
+        result = fit(points,np.zeros(3))
+        self.assertEqual((result['shape'],result['method']),('C2','angular_width'))
+        self.assertGreaterEqual(result['separation'],.7)
+        self.assertLessEqual(result['error'],11)
+
     def test_lying_hex_vs_box(self):
         length, d = 70,52
         x,y = np.mgrid[-35:36,-30:31].reshape(2,-1)
