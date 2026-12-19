@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from loading_collision import Solid, check_camera_path, check_pose, wrist_camera, camera_tree
+from loading_collision import SolidIndex, Solid, check_camera_path, check_pose, wrist_camera, camera_tree
 from packing import BOX, outline
 from project_run import Project
 from sort_transfer import Area
@@ -31,6 +31,21 @@ class LoadingTest(unittest.TestCase):
             other = drop.copy()
             other[:3,:3] = Rotation.from_euler('z',angle,degrees=True).as_matrix() @ drop[:3,:3]
             check_camera_path(above,other,[fifth])
+
+    def test_index_includes_swept_camera_and_cargo(self):
+        pose = np.eye(4)
+        previous = np.eye(4)
+        previous[0,3] = .8
+        tool = (np.array([[-1,-1,-1],[1,1,1]]), [])
+        center = wrist_camera().mean(0) + [400,0,0]
+        row = dict(id=8,shape='BOX',size_mm=[20,20,20],pose=0,yaw=0,
+                   center=center[:2],z=center[2]-10,top=center[2]+10)
+        solids = SolidIndex([Solid(row,[0,0,0])])
+        check_pose('검사',pose,solids,tool)
+        with self.assertRaisesRegex(ValueError,'카메라.*#8'):
+            check_pose('검사',pose,solids,tool,previous=previous)
+        with self.assertRaisesRegex(ValueError,'이송 물체.*#8'):
+            check_pose('검사',pose,solids,tool,load=wrist_camera()+[400,0,0])
 
     def test_solid_interiors_no_inflation_and_hex_shoulders(self):
         row = dict(id=1,shape='BOX',size_mm=[60,60,60],pose=0,yaw=0,center=[0,0],z=0,top=60)

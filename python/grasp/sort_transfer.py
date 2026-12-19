@@ -347,6 +347,7 @@ def verify_pick_solids(legs, extra, solids, payload, plane, obstacles):
     if not solids and not len(obstacles):
         return
     grasp = legs[1][1]
+    solids = collision.SolidIndex(solids)
     collision.check_opening('파지', grasp, solids)
     load = np.vstack((payload, bottom_label.support(payload, plane)))
     load = load[ConvexHull(load).vertices]
@@ -362,13 +363,14 @@ def verify_pick_solids(legs, extra, solids, payload, plane, obstacles):
 
 
 def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, load,
-                    solids=(), released=None):
+                    solids=(), released=None, tree=None):
     label, goal, angle, tr = leg
     pieces = list(parts(angle))
     model = collision.tool_model(pieces)
     tool = model[0]
     plane = source if idx == 0 else dest
-    tree = collision.camera_tree(obstacles)
+    if tree is None:
+        tree = collision.camera_tree(obstacles)
     previous = None
     for pose in sampled_poses(tr):
         cargo = bottom_label.transform(load, start, pose) if idx <= 3 else None
@@ -459,6 +461,7 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
 
 def _plan_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
                 move, *, bypass, direct, next_pick, search, verified):
+    solids = collision.SolidIndex(area.solids)
     grasp = legs[1][1]
     support = bottom_label.support(payload, plane)
     src_z = np.min(support[:,2])/1000
@@ -490,8 +493,9 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
         route[7] = trial[7]
     # The drop pose is independent of the cruise height and return path.
     if 'opening' not in verified:
-        collision.check_opening("배치 개방", route[3][1], area.solids)
-        check_closure(route[3][1], area.plane, obstacles)
+        with search.stage('collision_s'):
+            collision.check_opening("배치 개방", route[3][1], solids)
+            check_closure(route[3][1], area.plane, obstacles)
         verified.add('opening')
     # Keep canonical stage indices for clearance checks, even without the ascent.
     first = 1 if prefix and transit_z == restored_z else 0
@@ -514,8 +518,10 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
         leg = (label, goal, angle, tr)
         if key not in verified:
             scene = after_release if index >= 5 else obstacles
-            verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load,
-                            area.solids, area.released)
+            with search.stage('collision_s'):
+                tree = search.obstacle_tree(scene, released=index >= 5)
+                verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load,
+                                solids, area.released, tree)
             verified.add(key)
         transfers.append(leg)
         if index == 3:

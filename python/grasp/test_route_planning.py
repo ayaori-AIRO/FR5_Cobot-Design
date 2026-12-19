@@ -31,6 +31,36 @@ class RoutePlanningTests(unittest.TestCase):
         self.assertEqual(self.fn.call_count, 6)
         self.assertEqual(self.search.stats['hits'], 1)
 
+    def test_obstacle_snapshot_and_release_are_separate(self):
+        points = np.ones((3,3))
+        first = self.search.obstacle_tree(points)
+        self.assertIs(first, self.search.obstacle_tree(points.copy()))
+        self.assertIsNot(first, self.search.obstacle_tree(points, released=True))
+        points[0,0] = 2
+        self.assertIsNot(first, self.search.obstacle_tree(points))
+        self.assertEqual(first.data[0,0], 1)
+        self.assertIsNone(self.search.obstacle_tree(points[:0]))
+        scene = object()
+        self.search.masks_for(scene)['key'] = True
+        self.assertTrue(self.search.masks_for(scene))
+        self.assertFalse(self.search.masks_for(object()))
+
+    def test_failed_branch_logs_its_own_times(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        self.leg()
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ValueError), self.search.measure('H','적재함',Path(folder),13):
+                list(self.search.candidates(iter([1,2])))
+                with self.search.stage('collision_s'):
+                    raise ValueError('간섭')
+            row = json.loads((Path(folder)/'route_timing.jsonl').read_text())
+        self.assertEqual(row['planning_s'], 0)
+        self.assertGreater(row['collision_s'], 0)
+        self.assertGreater(row['candidate_s'], 0)
+        self.assertEqual(row['id'], 13)
+
     def test_partial_path_is_skipped(self):
         self.fn.side_effect = PartialPathError('직선 경로 실패 0.892')
         for _ in range(2):

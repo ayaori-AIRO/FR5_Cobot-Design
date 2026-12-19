@@ -573,12 +573,13 @@ def main(argv=None, *, expected_folder=None, confirm=None, stop=None, project=No
         return
     rclpy.init()
     node = rclpy.create_node('ag95_pick_one')
-    feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
+    feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True,
+                              log_dir=folder, mode='execute')
     try:
         run(node, feedback, scene, args.execute, args.all, live_check=args.live_check,
             specs=scan_specs(folder) if args.execute else None)
     finally:
-        feedback.stop.set()
+        feedback.close()
         node.destroy_node()
         rclpy.try_shutdown()
 

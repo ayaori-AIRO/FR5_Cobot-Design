@@ -24,6 +24,23 @@ class StabilityTest(unittest.TestCase):
     def row(self,key,x,z,pose=0,code='N1'):
         return dict(unit(key,code),center=[x,0],z=z,top=z+orientations(key)[pose][2],pose=pose)
 
+    def test_floor_reuse_preserves_label_rules_and_invalidates_moved_load(self):
+        import packing
+        base = self.row('B1',0,0)
+        cache = {}
+        with patch('packing.insertion_blocked', wraps=packing.insertion_blocked) as check:
+            heavy = choices(unit(code='H1'),self.region,[base],fixed=True,floor_cache=cache)
+            check.reset_mock()
+            normal = choices(unit(),self.region,[base],fixed=True,floor_cache=cache)
+            self.assertTrue(all(c.args[1] > 0 for c in check.call_args_list))
+        self.assertTrue(heavy and all(p['z']==0 for p in heavy))
+        self.assertTrue(any(p['z']>0 for p in normal))
+        self.assertEqual(normal, choices(unit(),self.region,[base],fixed=True))
+        base['center'][0] += 20
+        moved = choices(unit(),self.region,[base],fixed=True,floor_cache=cache)
+        self.assertEqual(moved, choices(unit(),self.region,[base],fixed=True))
+        self.assertEqual(len(cache), 2)
+
     def test_b6_on_b1_and_depth(self):
         from packing import checked_stack,volume
         from project_run import measured_support

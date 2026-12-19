@@ -26,7 +26,6 @@ def wrist_camera():
 
 class Solid:
     def __init__(self, row, plane):
-        self.number = row['id']
         # A lying hex has a narrower roof and foot, with full width at mid-height.
         levels = [(0., False), (1., False)]
         if row['shape'].startswith('HEX') and row['pose']:
@@ -36,7 +35,17 @@ class Solid:
             xy = outline(row, contact).astype(float)
             z = xy @ plane[:2] + plane[2]*1000 + (1-t)*row['z'] + t*row['top']
             layers.append(np.column_stack((xy,z)))
-        self.xyz = np.vstack(layers)
+        self._set_geometry(row['id'], np.vstack(layers))
+
+    @classmethod
+    def from_vertices(cls, number, vertices):
+        obj = cls.__new__(cls)
+        obj._set_geometry(number, vertices)
+        return obj
+
+    def _set_geometry(self, number, vertices):
+        self.number = number
+        self.xyz = vertices
         self.lo, self.hi = self.xyz.min(0), self.xyz.max(0)
         self.faces = ConvexHull(self.xyz).equations
 
@@ -60,6 +69,23 @@ def camera_tree(points):
     return cKDTree(points) if len(points) else None
 
 
+class SolidIndex:
+    """Use bounds of the complete tool, swept camera and payload at each sample."""
+    def __init__(self, solids):
+        self.items = tuple(solids)
+        self.lo = np.array([obj.lo for obj in self.items])
+        self.hi = np.array([obj.hi for obj in self.items])
+
+    def __len__(self):
+        return len(self.items)
+
+    def nearby(self, *clouds):
+        lo = np.minimum.reduce([v.min(0) for v in clouds if v is not None])
+        hi = np.maximum.reduce([v.max(0) for v in clouds if v is not None])
+        far = np.any((self.hi <= lo) | (self.lo >= hi), axis=1)
+        return [self.items[i] for i in np.flatnonzero(~far)]
+
+
 def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None, previous=None):
     rot, trans = pose[:3,:3], pose[:3,3]*1000
     camera = wrist_camera() @ rot.T + trans
@@ -73,15 +99,18 @@ def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None,
                 raise ValueError(f'{label} 손목 카메라와 관측 점군 간섭')
     if previous is not None:
         camera = np.vstack((camera, wrist_camera() @ previous[:3,:3].T + previous[:3,3]*1000))
-    for obj in solids:
+    if solids:
+        vertices, slices = pieces
+        tool = vertices @ rot.T + trans
+        if isinstance(solids, SolidIndex):
+            solids = solids.nearby(camera, tool, load)
+    for obj in solids or ():
         if obj.intersects(camera):
             raise ValueError(f'{label} 손목 카메라와 적재물 #{obj.number} 간섭')
     if released is not None and released.intersects(camera):
         raise ValueError(f'{label} 손목 카메라와 배치 물체 간섭')
     if not solids:
         return
-    vertices, slices = pieces
-    tool = vertices @ rot.T + trans
     lo, hi = tool.min(0), tool.max(0)
     for obj in solids:
         if load is not None and obj.intersects(load):
@@ -98,11 +127,16 @@ def tool_model(parts):
     return np.vstack(pieces), [slice(a,b) for a,b in zip(ends,ends[1:])]
 
 
-def check_opening(label, pose, solids):
+@lru_cache(maxsize=1)
+def opening_models():
     from tilt_geometry import parts
+    return tuple(tool_model(parts(q)) for q in np.linspace(0., .93, 95))
+
+
+def check_opening(label, pose, solids):
     if solids:
-        for q in np.linspace(0., .93, 95):
-            check_pose(label, pose, solids, tool_model(parts(q)))
+        for model in opening_models():
+            check_pose(label, pose, solids, model)
 
 
 def check_camera_path(above, drop, solids):

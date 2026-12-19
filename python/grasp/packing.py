@@ -584,7 +584,16 @@ def edge_centers(region, poly, *, refine=True):
                 yield b-delta
 
 
-def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject=None):
+def insertion_blocked(poly, z, obstacles):
+    # Integer enclosing rectangles conservatively retain touching neighbours.
+    x, y, w, h = cv2.boundingRect(poly)
+    return any(top > z+1 and x <= right and y <= high and left <= x+w and low <= y+h
+               and overlap(poly, other) > 0
+               for top, other, left, low, right, high in obstacles)
+
+
+def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject=None,
+            floor_cache=None):
     """Enumerate ground positions and coplanar support centres, in base XY."""
     if gap is None:
         gap = 12. if buffer else 0.
@@ -597,6 +606,15 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
     axis = rotation(rect[2])
     bounds = (region-center)@axis.T
     scene = [(p,outline(p),outline(p,True)) for p in placed]
+    obstacles = []
+    for row, other, _ in scene:
+        x, y, w, h = cv2.boundingRect(other)
+        obstacles.append((row['top'], other, x, y, x+w, y+h))
+    # Only the insertion test is independent of label, support and ranking.
+    shared = None
+    if floor_cache is not None and not buffer and label[:1] in ('H', 'N'):
+        signature = tuple((top, other.tobytes()) for top, other, *_ in obstacles)
+        shared = floor_cache.setdefault(signature, {})
     tops = [] if buffer or label.startswith('H') else [
         p for p in placed if p['code'][0] in 'NH']
     sites = [(np.array(p['center']),p['top']) for p in tops]
@@ -654,10 +672,9 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                             floor.append((pos@axis+center, 0.))
             for xy,z in sites+floor:
                 shape = np.float32(poly+xy)
-                interior = all(inside(region,pt,gap if buffer else 0.) for pt in shape)
                 candidate = dict(item,pose=pose,yaw=yaw,center=xy.tolist(),z=float(z),
                                  top=float(z+height))
-                if buffer and not interior:
+                if buffer and not all(inside(region,pt,gap) for pt in shape):
                     if reject:
                         reject(candidate, '버퍼 경계 여유 부족')
                     continue
@@ -667,10 +684,18 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                     continue
                 # Keep clearance to neighbours along the insertion column.
                 expanded = np.float32(padded+xy)
-                if any(p['top'] > z+1 and overlap(expanded,other)>0 for p,other,_ in scene):
+                if shared is not None and not z:
+                    key = expanded.tobytes()
+                    if key not in shared:
+                        shared[key] = insertion_blocked(expanded, z, obstacles)
+                    blocked = shared[key]
+                else:
+                    blocked = insertion_blocked(expanded, z, obstacles)
+                if blocked:
                     if reject:
                         reject(candidate, '주변 물체와 삽입 공간 중첩')
                     continue
+                interior = buffer or all(inside(region,pt) for pt in shape)
                 # Inradius of the centred contact face, including round and hexagonal roofs.
                 fraction,margin = 1., cv2.pointPolygonTest(np.float32(bottom),(0.,0.),True)
                 if z:

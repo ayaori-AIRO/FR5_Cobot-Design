@@ -203,7 +203,7 @@ def return_home(control):
 
     sc.rclpy.init(args=[])
     node = sc.rclpy.create_node('fr5_ui_motion')
-    fb = sc.FlangeFeedback(node.get_clock(), use_rpc=True)
+    fb = sc.FlangeFeedback(node.get_clock(), use_rpc=True, log_dir=sc.HERE/'result'/'feedback', mode='home')
     motion = sc.ScanReplay(node, fb)
     motion.stop = control.stop
     fixed = sc.Camera(node, depth_only=True, queue_size=sc.DEPTH_FRAMES)
@@ -248,7 +248,7 @@ def return_home(control):
         require(np.max(abs(motion.measured()-target)) < .005, '정면 도착 오차 확인 필요')
     finally:
         motion.stop.set()
-        fb.stop.set()
+        fb.close()
         sc.rclpy.try_shutdown()
         worker.join(timeout=2)
         node.destroy_node()
@@ -258,11 +258,12 @@ def run_scan(control):
     import scanning as sc
     sc.rclpy.init(args=[])
     node = sc.rclpy.create_node('worktable_scan')
-    feedback = sc.FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
+    feedback = sc.FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True,
+                              log_dir=sc.HERE/'result'/'feedback', mode='scan')
     try:
         return sc.run(node, feedback, control=control)
     finally:
-        feedback.stop.set()
+        feedback.close()
         node.destroy_node()
         sc.rclpy.try_shutdown()
 
@@ -283,7 +284,9 @@ def review_copy(folder, output):
         render(Path(temp), output)
 
 
-def check_initial_supply(count, control):
+def check_supply(count, control, *, resupply):
+    if count not in (1, 2, 3):
+        raise ValueError('잘못된 공급 수량')
     import scanning as sc
     from segmentation import segment
     sc.rclpy.init(args=[])
@@ -291,6 +294,7 @@ def check_initial_supply(count, control):
     try:
         camera = sc.Camera(node,depth_only=True,queue_size=sc.DEPTH_FRAMES)
         seen = 0
+        previous = None
         after = node.get_clock().now().nanoseconds
         start = time.monotonic()
         frames = []
@@ -310,8 +314,15 @@ def check_initial_supply(count, control):
                     raise ValueError('작업대 영역 설정 확인 필요')
                 _, objects = segment(camera,sc.median_depth(frames),config)
                 frames.clear()
-                print(f'작업대 공급 확인 {len(objects)}/{count}',flush=True)
-                if len(objects) != count:
+                detected = len(objects)
+                if detected != previous:
+                    state = '공급 대기' if detected != count else '수량 확인 중'
+                    print(f'작업대 {state} · {detected}/{count}개', flush=True)
+                    previous = detected
+                if detected != count:
+                    if resupply:
+                        seen = 0
+                        continue
                     raise ValueError(f'최초 공급 {len(objects)}/{count}개 · 수량과 작업자 이탈 확인 후 START를 다시 누르세요.')
                 seen += 1
                 if seen == 2:
@@ -331,8 +342,8 @@ def main(action, output, source):
     Thread(target=control.listen, daemon=True).start()
     if action in ('jaw_open', 'jaw_close'):
         return control_jaw(control, 100 if action == 'jaw_open' else 0)
-    if action == 'initial_supply':
-        return check_initial_supply(int(source), control)
+    if action in ('initial_supply', 'resupply'):
+        return check_supply(int(source), control, resupply=action == 'resupply')
     if action == 'simulate':
         from packing_sim import Simulation
         sim = Simulation(int(source))

@@ -36,7 +36,7 @@ class FeedbackTransport(xmlrpc.client.Transport):
 
 class FlangeFeedback:
     """Read FR5 state frames. Timestamps are host receipt times in the ROS clock."""
-    def __init__(self, clock, *, use_rpc=False, retry_slow_sample=False):
+    def __init__(self, clock, *, use_rpc=False, retry_slow_sample=False, log_dir=None, mode="rpc"):
         self.retry_slow_sample = retry_slow_sample
         self.slow_samples = 0
         self.last_slow_ms = 0.
@@ -46,49 +46,83 @@ class FlangeFeedback:
         self.stop = Event()
         self.error = "Waiting for FR5 feedback"
         self.source = "FR5 read-only XML-RPC" if use_rpc else "FR5 state port 20004"
+        self.timing = None
+        if use_rpc and log_dir is not None:
+            from rpc_timing import RpcTiming
+            self.timing = RpcTiming(log_dir, mode)
         self.worker = Thread(target=self.receive_rpc if use_rpc else self.receive, daemon=True)
         self.worker.start()
+
+    def close(self):
+        self.stop.set()
+        self.worker.join(timeout=1.2)
+        if self.timing:
+            self.timing.close()
 
     def receive_rpc(self):
         # ros2_control already consumes port 20004 during automatic movement.
         methods = ('GetActualToolFlangePose', 'GetActualJointSpeedsDegree', 'GetActualJointPosDegree')
         while not self.stop.is_set():
+            start = elapsed = None
+            durations = {}
+            outcome = 'connection_error'
             try:
                 with xmlrpc.client.ServerProxy("http://192.168.58.2:20003/RPC2",
                                                transport=FeedbackTransport()) as controller:
                     while not self.stop.is_set():
+                        durations = dict.fromkeys(methods)
+                        elapsed = None
+                        outcome = 'rpc_error'
                         start = self.clock.now().nanoseconds
                         values = []
                         for name in methods:
-                            reply = getattr(controller, name)(1)
+                            before = time.perf_counter_ns()
+                            try:
+                                reply = getattr(controller, name)(1)
+                            finally:
+                                durations[name] = (time.perf_counter_ns()-before)/1e6
+                            outcome = 'invalid_reply'
                             if not isinstance(reply, (list, tuple)) or len(reply) != 7 or reply[0] != 0:
                                 raise ValueError(f"{name} failed: {reply}")
                             vector = np.asarray(reply[1:], dtype=float)
                             if not np.isfinite(vector).all():
                                 raise ValueError(f"Invalid {name} feedback")
                             values.append(vector)
+                            outcome = 'rpc_error'
                         end = self.clock.now().nanoseconds
+                        elapsed = (end-start)/1e6
                         if self.retry_slow_sample and end - start > 40_000_000:
                             # A slow but complete response does not invalidate the RPC
                             # connection. Require an entirely new stationary interval.
                             with self.lock:
+                                cleared = len(self.frames)
                                 self.frames.clear()
                                 self.slow_samples += 1
                                 self.last_slow_ms = (end-start)/1e6
                                 self.error = "FR5 feedback queries exceeded the sampling window"
+                            if self.timing:
+                                self.timing.sample(start, elapsed, durations, 'slow', cleared)
                             self.stop.wait(.02)
                             continue
                         if not 0 <= end - start <= 40_000_000:
+                            outcome = 'slow' if end > start else 'clock_error'
                             raise ValueError("FR5 feedback queries exceeded the sampling window")
                         with self.lock:
                             self.frames.append(((start + end) // 2, *values))
                             if self.retry_slow_sample:
                                 self.error = "No matching timestamp"
+                        if self.timing:
+                            self.timing.sample(start, elapsed, durations, 'ok')
                         self.stop.wait(.02)
             except (OSError, ValueError, xmlrpc.client.Error) as exc:
                 with self.lock:
+                    cleared = len(self.frames)
                     self.frames.clear()
                     self.error = str(exc)
+                if self.timing:
+                    if start is not None and elapsed is None:
+                        elapsed = (self.clock.now().nanoseconds-start)/1e6
+                    self.timing.sample(start, elapsed, durations, outcome, cleared, str(exc))
                 self.stop.wait(.5)
 
     def receive(self):

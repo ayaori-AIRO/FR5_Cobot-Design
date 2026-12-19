@@ -63,6 +63,8 @@ def stationary_pose(motion, *, guard=None, timeout=FEEDBACK_TIMEOUT, settling=Fa
 def retry_read(motion, read, timeout, *, guard=None, settling=False):
     deadline = time.monotonic() + timeout
     last = None
+    timing = getattr(getattr(motion, 'feedback', None), 'timing', None)
+    retries = 0
 
     def remaining():
         if motion.stop.is_set():
@@ -70,6 +72,8 @@ def retry_read(motion, read, timeout, *, guard=None, settling=False):
         left = deadline - time.monotonic()
         if left <= 0:
             reason = f" | {last}" if last else ""
+            if timing:
+                timing.event('timeout', timeout_s=timeout, retries=retries, last_error=last)
             raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {timeout:g}초 초과{reason}")
         return left
 
@@ -88,6 +92,9 @@ def retry_read(motion, read, timeout, *, guard=None, settling=False):
             if last is None:
                 print(f"FR5 정지 자세 재확인 중 | 최대 {timeout:g}초 | {exc}", flush=True)
             last = str(exc)
+            retries += 1
+            if timing:
+                timing.event('retry', attempt=retries, error=last)
             motion.stop.wait(min(.1, remaining()))
             continue
         remaining()
@@ -95,6 +102,8 @@ def retry_read(motion, read, timeout, *, guard=None, settling=False):
             if guard is not None:
                 guard()
                 remaining()
+            if timing:
+                timing.event('recovered', retries=retries)
             print("FR5 정지 피드백 재수신 완료", flush=True)
         return value
 
@@ -721,7 +730,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     rclpy.init()
     node = rclpy.create_node("worktable_scan")
-    feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
+    feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True,
+                              log_dir=HERE/'result'/'feedback', mode='scan')
     try:
         if args.record_front:
             time.sleep(.8)
@@ -731,6 +741,6 @@ if __name__ == "__main__":
     except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
         raise SystemExit(str(exc))
     finally:
-        feedback.stop.set()
+        feedback.close()
         node.destroy_node()
         rclpy.try_shutdown()

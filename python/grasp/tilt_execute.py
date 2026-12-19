@@ -260,9 +260,14 @@ def execute_cycle(motion, send, legs, width, start, front, validate_scene, mode=
         else:
             check_held(send, held)
             trajectory = held_path(trajectory, spec)
+        timing = getattr(motion.feedback, 'timing', None)
+        if timing:
+            timing.event('before_move', label=label)
         print(label, flush=True)
         held_guard = None if held is None else lambda: check_held(send, held)
         execute_once(motion, trajectory, held_guard)
+        if timing:
+            timing.event('move_completed', label=label)
         time.sleep(.4)
         wait_arrival(motion, goal, held_guard)
         if index == 2 and inspection is not None:
@@ -399,7 +404,8 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
             from scan_labels import detector
             model = detector()
             fixed_rgb = Camera(node)
-        feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True)
+        feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True,
+                                  log_dir=folder, mode='execute')
         motion = Replay(node, feedback)
         if stop is not None:
             motion.stop = stop
@@ -595,7 +601,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         if motion is not None:
             motion.stop.set()
         if feedback is not None:
-            feedback.stop.set()
+            feedback.close()
         rclpy.try_shutdown()
         if worker is not None:
             worker.join(timeout=2)

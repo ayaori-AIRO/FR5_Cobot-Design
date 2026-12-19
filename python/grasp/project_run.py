@@ -4,6 +4,8 @@ from route_planning import RouteSearch, diverse, remaining_branches
 from pathlib import Path
 from dataclasses import replace
 from loading_collision import Solid, check_camera_path
+from floor_space import FloorSpace
+from clearance_review import ClearanceReview
 from scipy.spatial import ConvexHull
 import cv2
 import numpy as np
@@ -98,7 +100,8 @@ def rank_loading(plans, region, preferred, existing=(), config=None):
     """Reserve floor until the five heavy items are down, then balance heights."""
     faces = ConvexHull(region).equations
 
-    reserve = sum(p['code'].startswith('H') for p in existing) < 5
+    remaining = max(0, 5 - sum(p['code'].startswith('H') for p in existing))
+    spaces = {}
     inward = region.mean(axis=0)
     inward = inward/max(1.,np.linalg.norm(inward))
 
@@ -107,11 +110,18 @@ def rank_loading(plans, region, preferred, existing=(), config=None):
                     if preferred else 0.)
         edges = 0
         offset = float("inf")
+        compact = ()
         if not plan['z']:
-            gaps = -(outline(plan) @ faces[:, :2].T + faces[:, 2]).max(axis=0)
+            poly = outline(plan)
+            gaps = -(poly @ faces[:, :2].T + faces[:, 2]).max(axis=0)
             if gaps.min() >= -.001:
                 edges = np.count_nonzero(gaps <= 1.)
                 offset = round(float(sum(sorted(gaps)[:2])), 2)
+            if existing:
+                left = max(0,remaining - int(plan['code'].startswith('H')))
+                if left not in spaces:
+                    spaces[left] = FloorSpace(region, existing, left)
+                compact = (offset == float('inf'), *spaces[left].score(poly))
         normal = plan['code'].startswith('N')
         stack = bool(plan['z'])
         on_heavy = stack and any(existing[j]['code'].startswith('H')
@@ -119,8 +129,8 @@ def rank_loading(plans, region, preferred, existing=(), config=None):
         # Prefer filling the far side before a tall near column blocks access.
         reach = float(np.dot(plan['center'],inward))
         blind = stack and config is not None and needs_wrist(plan,existing,config)
-        return (normal and reserve and not stack, int(plan['top']//25), blind, not on_heavy,
-                -edges, offset, -int(reach//40), -plan['score'], distance)
+        return (normal and remaining > 0 and not stack, int(plan['top']//25), blind, not on_heavy,
+                compact, -edges, offset, -int(reach//40), -plan['score'], distance)
     plans.sort(key=rank)
 
 
@@ -314,9 +324,10 @@ class Project:
         return tuple(Solid(r, self.configs[r['zone']]['plane']) for r in self.rows
                      if r['id'] != exclude)
 
-    def candidates(self, item, zone, scene, plane, payload, reject):
+    def candidates(self, item, zone, scene, plane, payload, reject, search=None):
         region = boundary(scene.config)
-        plans = choices(item,region,self.in_zone(zone),buffer=zone==BUFFER,fixed=True, reject=reject)
+        plans = choices(item,region,self.in_zone(zone),buffer=zone==BUFFER,fixed=True, reject=reject,
+                        floor_cache=search.floor_cache if search else None)
         if zone == BOX:
             rank_loading(plans, region, self.preferred.get(item['id']), self.in_zone(BOX), scene.config)
         points = scene.obstacles
@@ -336,10 +347,13 @@ class Project:
             hits = (levels > goal['z'] + 6) & mask(points, poly, gap)
             if not hits.any():
                 return False
-            reject(dict(goal, interference=points[hits]), reason)
+            details = dict(goal, interference=points[hits])
+            if gap == 10 and zone == BOX:
+                details['review_hull'] = poly
+            reject(details, reason)
             return True
 
-        def blocked(poly, gap):
+        def floor_reason(poly, gap):
             if zone == BUFFER:
                 return '바닥 점유 또는 깊이 누락' if mask(points, poly, gap).any() else None
             if mask(measured, poly, gap).any():
@@ -347,6 +361,18 @@ class Project:
             if mask(unknown, poly).any():
                 return '접지 영역 내 깊이 누락 또는 가림'
             return None
+
+        shared = search.masks_for(scene) if search and zone == BOX else None
+
+        def blocked(poly, gap):
+            if shared is None:
+                return floor_reason(poly, gap)
+            key = (gap, poly.dtype.str, poly.shape, poly.tobytes())
+            if key not in shared:
+                shared[key] = floor_reason(poly, gap)
+            else:
+                search.stats['floor_hits'] += 1
+            return shared[key]
 
         existing = self.in_zone(zone)
         unavailable = recheck_roofs(existing, points, scene.plane) if zone == BOX else set()
@@ -390,6 +416,8 @@ class Project:
                     continue
                 hull = cv2.convexHull(np.float32(xyz[:,:2])).reshape(-1,2)
                 if not p['z'] and (reason := blocked(hull,10)):
+                    if zone == BOX and reason == '바닥 주변 실측 장애물':
+                        goal['review_hull'] = hull
                     reject(goal, '이송 물체 외곽 | '+reason)
                     continue
                 if p['z'] and overhead(goal, hull, 10, '이송 물체 외곽 간섭'):
@@ -400,11 +428,16 @@ class Project:
                 yield move,goal
 
     def plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra, *, bypass=False, search=None):
+        if search is None:
+            search = RouteSearch(sorter.motion.stop)
+        with search.measure(item['code'], zone, self.folder, item['id']):
+            return self._plan(item, planner, zone, scene, plane, payload, others, sorter,
+                              display, legs, extra, bypass, search)
+
+    def _plan(self, item, planner, zone, scene, plane, payload, others, sorter, display, legs, extra, bypass, search):
         from sort_transfer import build_route, BufferSurveyNeeded, verify_pick_solids
         from bottom_label import transfer_prefix, verify
         from tilt_execute import recheck
-        if search is None:
-            search = RouteSearch(sorter.motion.stop)
         item, payload, alignment, estimate = carried(item,legs[1][1],payload)
         start_pose = transfer_prefix(extra)[-1][1] if extra else legs[2][1]
         if estimate['turn']:
@@ -413,7 +446,15 @@ class Project:
             if extra:
                 verify(extra,legs[1][1],plane,payload,nearby)
         solids = self.solids(exclude=item['id'])
-        verify_pick_solids(legs, extra, solids, payload, plane, np.vstack((others,scene.obstacles)))
+        with search.stage('collision_s'):
+            verify_pick_solids(legs, extra, solids, payload, plane, np.vstack((others,scene.obstacles)))
+
+        def capture():
+            from sort_transfer import Area, observe
+            fresh = observe(sorter.box, sorter.box_config, sorter.motion, stacked=True)
+            self.verify_scene(BOX, Area(sorter.box_config, fresh))
+            return fresh
+
         log = self.folder / 'placement_candidates.jsonl'
         print(f"물체 {item['id']} | {zone} 배치 후보 기록 {log}", flush=True)
         with log.open('a', encoding='utf-8') as stream:
@@ -422,6 +463,13 @@ class Project:
                              center_mm=list(map(float, candidate['center'])),
                              z_mm=float(candidate['z']), yaw_deg=float(candidate['yaw']),
                              selected=selected, reason=reason)
+                if 'review_hull' in candidate:
+                    if search.review is None or search.review.scene is not scene:
+                        search.review = ClearanceReview(self.folder, scene, capture)
+                    move = rigid(item, candidate, plane, scene.plane, payload)
+                    with search.stage('review_s'):
+                        event['clearance_10mm'] = search.review.compare(
+                            candidate, candidate['review_hull'], move @ legs[0][1], move @ legs[1][1], solids)
                 if 'interference' in candidate:
                     hits = candidate['interference']
                     event.update(hit_count=len(hits), hit_xyz_mm=hits.tolist())
@@ -429,7 +477,8 @@ class Project:
 
             error = '빈 공간 또는 지지면 부족'
             attempts = 0
-            for move,goal in self.candidates(item,zone,scene,plane,payload,record):
+            plans = self.candidates(item,zone,scene,plane,payload,record,search)
+            for move,goal in search.candidates(plans):
                 require(not sorter.motion.stop.is_set(),'중단 요청')
                 if attempts>=32:
                     record(goal, "경로 탐색 32회 한도")
@@ -439,7 +488,8 @@ class Project:
                     if bypass:
                         region = np.vstack([boundary(self.configs[BUFFER]),
                                             *(outline(r) for r in self.in_zone(BUFFER))])
-                    check_camera_path(move @ legs[0][1], move @ legs[1][1], solids)
+                    with search.stage('collision_s'):
+                        check_camera_path(move @ legs[0][1], move @ legs[1][1], solids)
                     wrist = zone == BOX and needs_wrist(goal,self.in_zone(BOX),scene.config)
                     area = replace(scene, solids=solids, released=Solid(goal,scene.plane),
                                    roof=goal if wrist else None)
@@ -688,9 +738,8 @@ class Project:
                         if zone==BUFFER and BUFFER in routes:
                             plan = routes[BUFFER]
                         else:
-                            with search.measure(kind, zone):
-                                plan = self.plan(dict(item,code=kind),planner,zone,scene,plane,payload,
-                                                 surrounding,sorter,display,legs,extra,search=search)
+                            plan = self.plan(dict(item,code=kind),planner,zone,scene,plane,payload,
+                                             surrounding,sorter,display,legs,extra,search=search)
                         routes[kind] = plan
                         if zone==BUFFER:
                             routes[BUFFER] = plan
@@ -703,9 +752,8 @@ class Project:
                 # Conflicting reads still need a destination after all F items are accounted for.
                 if BUFFER not in routes:
                     surrounding = np.vstack([others, zones[BOX].obstacles])
-                    with search.measure('미확인', BUFFER):
-                        routes[BUFFER] = self.plan(dict(item, code='unknown'), planner, BUFFER,
-                                                   zones[BUFFER], plane, payload, surrounding,
+                    routes[BUFFER] = self.plan(dict(item, code='unknown'), planner, BUFFER,
+                                               zones[BUFFER], plane, payload, surrounding,
                                                    sorter, display, legs, extra, search=search)
                 routes['?'] = routes[BUFFER]
         for route,row in {id(r):r for r in routes.values()}.values():
