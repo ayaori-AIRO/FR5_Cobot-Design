@@ -11,6 +11,40 @@ import sort_transfer as s
 
 
 class SortTest(unittest.TestCase):
+    def test_single_point_retry_only_for_short_inspection_lift(self):
+        empty = np.empty((0,3))
+        scene = s.Area(dict(plane=[0.,0.,0.], vertices_m=[[0.,0.,0.]]), empty)
+        payload = np.array([[x,y,z] for x in (480.,520.) for y in (-20.,20.) for z in (5.,65.)])
+        grasp = np.eye(4)
+        grasp[:3,3] = [.5,0.,.25]
+        legs = [('source',s.shifted(grasp,z),jaw,None)
+                for z,jaw in ((.1,0.),(0.,0.),(.05,.4))]
+        for lift, error, calls in ((.169784, s.SinglePointPathError, 2),
+                                   (.169784, ValueError, 1),
+                                   (.165, s.SinglePointPathError, 1)):
+            extra = [('inspect',s.shifted(grasp,lift),.4,None)]*4
+            with self.subTest(lift=lift,error=error), patch.object(
+                    s,'endpoint',return_value=np.zeros(6)), patch.object(
+                    s,'check_closure'), patch.object(s,'plan_leg',side_effect=error('invalid')) as plan:
+                with self.assertRaisesRegex(error, 'invalid'):
+                    s.build_route(Mock(),s.BUFFER,scene,np.zeros(3),payload,empty,
+                                  np.zeros(6),grasp,None,legs,extra,np.eye(4))
+                self.assertEqual(plan.call_count,calls)
+                for i,call in enumerate(plan.call_args_list):
+                    self.assertAlmostEqual(call.args[6], .170-lift+i*.001)
+
+    def test_invalid_joint_names_or_empty_path_do_not_trigger_lift_retry(self):
+        motion = Mock()
+        reply = motion.wait.return_value
+        reply.error_code.val, reply.fraction = 1, 1.
+        jt = reply.solution.joint_trajectory
+        for names, points in ((s.JOINTS[:-1],[Mock()]), (s.JOINTS,[]), (s.JOINTS,[Mock()])):
+            jt.joint_names, jt.points = names, points
+            with self.assertRaises(ValueError) as caught:
+                s.plan_leg(motion, Mock(), Mock(), np.zeros(6), np.eye(4), .4, .000216)
+            self.assertEqual(isinstance(caught.exception,s.SinglePointPathError),
+                             names == s.JOINTS and len(points) == 1)
+
     def test_box_direct_release_and_preview_with_and_without_inspection(self):
         empty = np.empty((0,3))
         scene = s.Area(dict(plane=[0.,0.,0.], vertices_m=[[0.,0.,0.]]), empty)

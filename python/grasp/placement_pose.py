@@ -131,6 +131,10 @@ def top_pose(item, samples):
     return dict(item,center=center.tolist(),yaw=float(item['yaw']+best))
 
 
+class RoofObservationError(ValueError):
+    """Only a new depth observation can resolve this failure."""
+
+
 class PartialRoof(ValueError):
     """A fitted roof with insufficient observed area for confirming the support surface."""
 
@@ -140,10 +144,12 @@ class PartialRoof(ValueError):
         self.estimate = estimate
 
 
-def observe_item(item, points, plane, existing=()):
+def observe_item(item, points, plane, existing=(), *, check_coverage=True):
     poly = outline(item,True)
     delta = height(points,plane)-item['top']
-    require(np.count_nonzero(mask(points,poly,-3) & (delta>10))<10,'예상 높이 위에 물체 감지')
+    high = mask(points,poly,-3) & (delta>10)
+    if np.count_nonzero(high) >= 10:
+        raise RoofObservationError(f'예상 높이 위에 물체 감지 | {high.sum()}점 · 최대 +{delta[high].max():.1f} mm')
     # Exclude known adjacent objects, then check the fitted solid against them.
     # On a horizontal hex prism the shoulders widen away from the roof.
     # Use a thinner top slice so their sloped returns do not bias the fit.
@@ -162,14 +168,14 @@ def observe_item(item, points, plane, existing=()):
             offset = float(np.median(delta[core]))
             candidates = nearby & (abs(delta-offset)<band) & (delta<=10)
     samples = points[candidates]
-    require(len(samples)>=30,'적재 윗면 깊이 부족')
+    if len(samples)<30:
+        raise RoofObservationError('적재 윗면 깊이 부족')
     measured = top_pose(item,samples)
     poly = outline(measured,True)
     require(np.mean(mask(samples,poly,5))>=.94,'배치 대상 분리 실패')
     samples = samples[mask(samples,poly,5)]
-    require(len(samples)>=30,'적재 윗면 깊이 부족')
-    hull = cv2.convexHull(np.float32(samples[:,:2]))
-    coverage = cv2.intersectConvexConvex(hull,poly)[0] / area(poly)
+    if len(samples)<30:
+        raise RoofObservationError('적재 윗면 깊이 부족')
     actual = height(samples,plane)
     if loading:
         require(abs(np.median(actual)-item['top'])<band,'적재 윗면 실측 높이 범위 초과')
@@ -180,8 +186,11 @@ def observe_item(item, points, plane, existing=()):
     require(shift<=25,'배치 대상 식별 범위 초과')
     result = dict(measured, top=float(np.median(actual)), shift_mm=shift,
                   turn_deg=measured['yaw']-item['yaw'])
-    if coverage < .6:
-        raise PartialRoof(coverage, samples, result)
+    if check_coverage:
+        hull = cv2.convexHull(np.float32(samples[:,:2]))
+        coverage = cv2.intersectConvexConvex(hull,poly)[0] / area(poly)
+        if coverage < .6:
+            raise PartialRoof(coverage, samples, result)
     return result
 
 

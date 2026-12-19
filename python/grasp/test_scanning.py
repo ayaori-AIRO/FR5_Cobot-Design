@@ -167,6 +167,104 @@ class ScanFeedbackTest(unittest.TestCase):
             self.assertEqual(feedback.error, 'No matching timestamp')
             self.assertEqual([c.args[0] for c in feedback.stop.wait.call_args_list], [.02, .02])
 
+    def delayed_rpc(self):
+        self.motion.recover_slow_rpc = True
+        self.motion.feedback = Mock(slow_samples=0)
+        self.now = 0.
+
+        def delayed():
+            self.now += 8.01
+            self.motion.feedback.slow_samples += 1
+            raise ValueError(self.gap)
+        return delayed
+
+    def test_late_recovery_checks_guard_and_sends_once(self):
+        delayed = self.delayed_rpc()
+        guard = Mock()
+
+        def read():
+            if not self.now:
+                delayed()
+            return np.zeros(6)
+
+        with patch('scanning.time.monotonic', lambda: self.now), \
+                patch.object(scanning.Replay, 'measured', side_effect=read), \
+                patch('handeye_motion.ExecuteTrajectory.Goal'):
+            scanning.execute_once(self.motion, self.tr, guard)
+        self.motion.execute.send_goal_async.assert_called_once()
+        self.assertGreaterEqual(guard.call_count, 3)
+        events = self.motion.feedback.timing.event.call_args_list
+        self.assertEqual([c.args[0] for c in events], ['retry', 'wait_extended', 'recovered'])
+
+    def test_sustained_delay_is_bounded_and_never_moves(self):
+        delayed = self.delayed_rpc()
+        with patch('scanning.time.monotonic', lambda: self.now), \
+                patch.object(scanning.Replay, 'measured', side_effect=delayed), \
+                self.assertRaisesRegex(scanning.FeedbackTimeout, '32초'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_not_called()
+
+    def test_grip_loss_during_extension_blocks_send(self):
+        delayed = self.delayed_rpc()
+        with patch('scanning.time.monotonic', lambda: self.now), \
+                patch.object(scanning.Replay, 'measured', side_effect=delayed), \
+                self.assertRaisesRegex(ValueError, '놓침'):
+            scanning.execute_once(self.motion, self.tr, Mock(side_effect=[None, ValueError('놓침')]))
+        self.motion.execute.send_goal_async.assert_not_called()
+
+    def initial_joint_stream(self, positions, stamp=10):
+        motion = self.motion
+        motion.last_state = None
+        motion.node = Mock()
+        motion.node.get_clock.return_value.now.return_value.nanoseconds = 10_000_000_000
+        motion.node.count_publishers.side_effect = [0, 1]
+        motion.feedback = Mock(slow_samples=0)
+        motion.feedback.at_rest.return_value = np.eye(4), np.zeros(6)
+        self.now = 0.
+
+        def receive(_):
+            self.now += 4.1
+            if self.now >= 8:
+                msg = Mock(position=positions)
+                msg.name = scanning.JOINTS
+                msg.header.stamp.sec = stamp
+                msg.header.stamp.nanosec = 0
+                motion.on_state(msg)
+        motion.stop.wait.side_effect = receive
+
+    def test_discovery_then_first_joint_message_sends_once(self):
+        self.initial_joint_stream(np.zeros(6))
+        with patch('scanning.time.monotonic', lambda: self.now), \
+                patch('handeye_motion.ExecuteTrajectory.Goal'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_called_once()
+        self.assertEqual(self.motion.feedback.at_rest.call_count, 3)
+        events = self.motion.feedback.timing.event.call_args_list
+        self.assertEqual([c.args[0] for c in events], ['retry', 'retry', 'wait_extended', 'recovered'])
+
+    def test_invalid_first_joint_message_blocks_execution(self):
+        for positions, stamp, reason in [(np.ones(6), 10, 'mismatch'), (np.zeros(6), 9, 'Stale')]:
+            self.initial_joint_stream(positions, stamp)
+            with patch('scanning.time.monotonic', lambda: self.now), self.assertRaisesRegex(ValueError, reason):
+                self.motion.execute_checked(self.tr)
+            self.motion.execute.send_goal_async.assert_not_called()
+
+    def test_missing_publisher_times_out_without_motion(self):
+        self.initial_joint_stream([])
+        self.motion.node.count_publishers.side_effect = None
+        self.motion.node.count_publishers.return_value = 0
+        with patch('scanning.time.monotonic', lambda: self.now), \
+                self.assertRaisesRegex(scanning.FeedbackTimeout, '32초.*No /joint_states publisher'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_not_called()
+
+    def test_stop_while_waiting_for_publisher(self):
+        self.initial_joint_stream([])
+        self.motion.stop.wait.side_effect = lambda _: setattr(self.motion.stop.is_set, 'return_value', True)
+        with self.assertRaisesRegex(ValueError, '중단 요청'):
+            self.motion.execute_checked(self.tr)
+        self.motion.execute.send_goal_async.assert_not_called()
+
     def test_fresh_feedback_after_three_seconds(self):
         with patch.object(scanning.Replay, 'measured', side_effect=[ValueError(self.gap), np.zeros(6)]), \
                 patch('scanning.time.monotonic', side_effect=[0., 0., 4., 4., 4.]):
@@ -217,14 +315,73 @@ class ScanFeedbackTest(unittest.TestCase):
         self.motion.execute.send_goal_async.assert_not_called()
 
     def test_recollect_after_feedback_gap(self):
+        self.motion.feedback = Mock()
         self.motion.node = Mock()
         self.motion.node.get_clock.return_value.now.return_value.nanoseconds = 123
-        with patch('scanning.worktable_burst', side_effect=[ValueError(self.gap), 'fresh']) as burst:
+        with patch('scanning.worktable_burst', side_effect=[ValueError(self.gap), ValueError('Incomplete FR5 feedback around image'), 'fresh']) as burst:
             self.assertEqual(scanning.capture_worktable(None, self.motion, 10, None, {}, .4), 'fresh')
-            self.assertEqual([call.args[2] for call in burst.call_args_list], [10, 123])
+            self.assertEqual([call.args[2] for call in burst.call_args_list], [10, 123, 124])
 
 
 class ScanTest(unittest.TestCase):
+    def test_wrist_gap_repeats_only_capture_after_two_expired_windows(self):
+        motion, camera = Mock(), Mock()
+        motion.stop.is_set.return_value = False
+        motion.feedback.slow_samples = 0
+        motion.node.get_clock.return_value.now.side_effect = [
+            Mock(nanoseconds=t) for t in (200,300)]
+        stamps = iter([101,201,301])
+        def read(*, after_ns):
+            camera.stamp_ns = next(stamps)
+            self.assertGreater(camera.stamp_ns, after_ns)
+            return camera.stamp_ns, np.ones((2,2))
+        camera.read.side_effect = read
+        target = np.zeros(6)
+        gap = ValueError('Incomplete FR5 feedback around image')
+        motion.feedback.at_rest.side_effect = [gap,gap,(np.eye(4),target)]
+        with patch('scanning.time.monotonic',side_effect=[0,0,7,7,7,14,14,14]):
+            result = scanning.synchronized_read(motion,'front',100,lambda stamp:
+                scanning.capture(camera,motion.feedback,stamp,target,motion.stop))
+        self.assertEqual(result[0],301)
+        self.assertEqual([c.args[0] for c in motion.feedback.at_rest.call_args_list],[101,201,301])
+        self.assertEqual([c.args[0] for c in motion.feedback.timing.event.call_args_list],
+                         ['image_retry','image_retry','image_recovered'])
+        motion.execute_checked.assert_not_called()
+
+    def test_scan_does_not_resend_trajectory_after_image_gap(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        motion.node.get_clock.return_value.now.return_value.nanoseconds = 100
+        q = np.zeros(6)
+        plans = {'right':(q,'right-leg'), 'return_front':(q,'return-leg')}
+        sample = (None,None,np.eye(4),q)
+        with TemporaryDirectory() as tmp, patch.object(scanning,'HERE',Path(tmp)), \
+                patch('scanning.time.sleep'), patch('scanning.verify_return'), \
+                patch('scanning.wrist_transform',return_value=np.eye(4)), \
+                patch('scanning.save_view') as save, patch('scanning.capture',side_effect=[
+                    scanning.ImageFeedbackTimeout('gap'),sample]):
+            scanning.scan(motion,None,Mock(),plans,{},.4)
+        save.assert_called_once()
+        self.assertEqual([c.args[0] for c in motion.execute_checked.call_args_list],
+                         ['right-leg','return-leg'])
+
+    def test_sync_recovery_does_not_mask_stop_or_invalid_feedback(self):
+        motion = Mock()
+        motion.stop.is_set.return_value = False
+        motion.node.get_clock.return_value.now.return_value.nanoseconds = 100
+        for error in (ValueError('Flange moving: wait until stationary'),
+                      ValueError('촬영 자세가 계획과 다릅니다.'), scanning.CameraTimeout('camera')):
+            read = Mock(side_effect=[scanning.ImageFeedbackTimeout('gap'),error])
+            with self.assertRaises(ValueError) as failure:
+                scanning.synchronized_read(motion,'front',10,read)
+            self.assertIs(failure.exception,error)
+        def cancel(stamp):
+            motion.stop.is_set.return_value = True
+            raise ValueError('Incomplete FR5 feedback around image')
+        with self.assertRaisesRegex(ValueError,'중단 요청'):
+            scanning.synchronized_read(motion,'front',10,cancel)
+        motion.execute_checked.assert_not_called()
+
     def test_label_buffer_uses_intermediate_frame_and_rejects_old_rgb(self):
         from collections import deque
         from types import SimpleNamespace
@@ -387,7 +544,7 @@ class ScanTest(unittest.TestCase):
             motion.stop.is_set.return_value = stopped
             with patch('scanning.worktable_burst', side_effect=error) as burst, self.assertRaises(ValueError):
                 scanning.capture_worktable(None, motion, 1, None, {}, .4)
-            burst.assert_called_once()
+            self.assertEqual(burst.call_count, 0 if stopped else 1)
 
     def test_no_stale_fallback(self):
         with TemporaryDirectory() as tmp, patch.object(reconstruction, 'RESULTS', Path(tmp)):
@@ -555,7 +712,7 @@ class RightViewRegistrationTest(unittest.TestCase):
     def test_joint_startup_wait_does_not_retry_mismatch(self):
         motion = Mock()
         motion.stop.is_set.return_value = False
-        read = Mock(side_effect=[ValueError('Waiting for /joint_states containing j1 through j6'),42])
+        read = Mock(side_effect=[scanning.JointStatePending('Waiting for /joint_states containing j1 through j6'),42])
         self.assertEqual(scanning.retry_read(motion,read,1),42)
         with self.assertRaisesRegex(ValueError,'mismatch'):
             scanning.retry_read(motion,Mock(side_effect=ValueError('j1 mismatch')),1)

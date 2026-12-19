@@ -249,33 +249,54 @@ def opening(send):
     return value  # 100 open in the installed feedback node
 
 
-def gripper_state(send):
+def gripper_state(send, *, carrying=False):
     # AG-95 manual, register 0x0201. This driver returns result,fault,state.
     reply = send('GetGripperMotionDone()')
+    if carrying and reply == '0,0,3':
+        raise DroppedLoad('AG95 물체 놓침 감지')
     require(reply != '0,0,3', 'AG95 물체 놓침 감지. 추가 이동 중지')
     require(reply in ('0,0,0', '0,0,1', '0,0,2'), 'AG95 동작 오류 '+reply)
     return int(reply[-1])
 
 
+class DroppedLoad(ValueError):
+    """AG95 explicitly reported loss while monitoring a confirmed grasp."""
+
+
 def check_held(send, held):
-    require(gripper_state(send) == 2, 'AG95 파지 상태 해제. 추가 이동 중지')
+    require(gripper_state(send, carrying=True) == 2, 'AG95 파지 상태 해제. 추가 이동 중지')
     require(abs(opening(send)-held) <= 2, 'AG95 개도 변화. 추가 이동 중지')
 
 
-def grip(send, width=None):
+class EmptyClose(ValueError):
+    """The jaws reached their empty end stop without reporting a hold."""
+
+
+def grip(send, width=None, *, reopen_empty=False, reopen_dropped=False):
     close = width is not None
     before = opening(send)
-    require(before >= 98 if close else 3 < before < 97, 'AG95 시작 개도 오류')
+    if reopen_dropped:
+        require(not close and send('GetGripperMotionDone()') == '0,0,3', 'AG95 낙하 상태 변경')
+    elif reopen_empty:
+        require(not close and before == 0 and gripper_state(send) == 1, '빈 그리퍼 상태 변경')
+    else:
+        require(before >= 98 if close else 3 < before < 97, 'AG95 시작 개도 오류')
     action, target = ('닫기', 0) if close else ('열기', 100)
     print(f'AG95 {action} | 목표 {target}% | 시작 개도 {before}%', flush=True)
     require(send(f'MoveGripper(1,{target},20,20)') == '0', 'AG95 명령 실패')
     deadline = time.monotonic()+7
     stable = []
     pos, done = before, "미수신"
+    empty_samples = 0
+    saw_hold = False
     while time.monotonic() < deadline:
         time.sleep(.15)
         done = gripper_state(send)
         pos = opening(send)
+        saw_hold |= done == 2
+        empty_samples = empty_samples+1 if done == 1 and pos == 0 else 0
+        if close and not saw_hold and empty_samples >= 3:
+            raise EmptyClose('AG95 닫기 확인 실패 | 파지 없이 완전히 닫힘. 추가 이동 중지')
         # Padded jaws make the reported opening unsuitable for sizing objects.
         good = (3 < pos < 97 and before-pos >= 4) if close else pos >= 98
         if done == (2 if close else 1) and good:
@@ -331,6 +352,10 @@ HANDLING_PROFILE = (.10, .12, .100)
 TRANSIT_PROFILE = (TRAVEL_SCALING, TRAVEL_ACCELERATION, .150)
 
 
+class SinglePointPathError(ValueError):
+    """MoveIt completed the request but returned only one trajectory point."""
+
+
 def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False, bottom=False, via=None):
     require(not (transit and bottom), '상공 이동과 바닥면 검사 속도 중복 지정')
     profile = TRANSIT_PROFILE if transit else HANDLING_PROFILE
@@ -357,7 +382,11 @@ def plan_leg(motion, cart, fk, joints, target, angle, distance, *, transit=False
     require(0 <= reply.fraction <= 1, 'MoveIt 직선 경로 비율 오류')
     if reply.fraction < .999999:
         raise PartialPathError(f'직선 경로 실패 {reply.fraction:.3f}')
-    require(len(jt.points) >= 2 and set(jt.joint_names) == set(JOINTS), '직선 경로 관절 정보 오류')
+    require(len(jt.joint_names) == len(JOINTS) and set(jt.joint_names) == set(JOINTS),
+            '직선 경로 관절 정보 오류')
+    if len(jt.points) == 1:
+        raise SinglePointPathError('직선 경로 궤적 점 1개')
+    require(len(jt.points) >= 2, '직선 경로 관절 정보 오류')
     path = np.array([p.positions for p in jt.points])[:, [jt.joint_names.index(j) for j in JOINTS]]
     times = np.array([p.time_from_start.sec+p.time_from_start.nanosec*1e-9 for p in jt.points])
     require(np.isfinite(path).all() and np.max(abs(path[0]-joints)) < .005

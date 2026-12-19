@@ -1,4 +1,4 @@
-"""Single hexagon or mixed batch, opt-in only. No automatic recovery."""
+"""Single hexagon or mixed batch, opt-in only. Recover only verified, isolated project failures."""
 import json
 import time
 from collections import deque
@@ -14,13 +14,13 @@ from scipy.spatial import ConvexHull, cKDTree
 
 from camera import Camera, DEPTH_FRAMES, median_depth
 from hex_tilt_preview import review
-from pick_one import (held_path, scan_specs, check_held, command, gripper_state, opening, perform, pose_check,
+from pick_one import (DroppedLoad, EmptyClose, grip, held_path, scan_specs, check_held, command, gripper_state, opening, perform, pose_check,
                       report_scene_mode, require, verify_live, wait_arrival)
 from reconstruction import read_view
 from scanning import JOINTS, FlangeFeedback, ScanReplay as Replay, wrist_transform, execute_once, stationary_pose
 from silhouette import depth_evidence, project, FREE_SPACE_MARGIN
 from tilt_geometry import MARGIN, clearance, parts, check_open_descent, open_pad_hits
-from tilt_rviz import Planner, check_closure, flange, plan_cycle, publish_paths
+from tilt_rviz import NoApproach, Planner, check_closure, flange, plan_cycle, publish_paths
 
 
 def end_state(legs):
@@ -331,12 +331,101 @@ def remaining_choices(choices, blocked):
         yield choice, width
 
 
+def recover_drop(sorter, planner, send, number, clouds, completed, models, unassigned, project):
+    """Locate the lost load on the table before opening and planning an empty return."""
+    from front_return import check_open_path, plan_home
+    from loading_collision import check_opening
+    from pick_one import check_scene, plan_leg
+    from segmentation import segment
+    from sort_transfer import read_depth
+
+    motion, camera, config = sorter.motion, sorter.fixed, sorter.config
+    pose, joints = stationary_pose(motion, settling=True)
+    pose_check(pose, flange(joints))
+    ids = [n for n in models if n not in completed]
+    depth = read_depth(camera, motion)
+    points, objects = segment(camera, depth, config)
+    observed = [points[obj.pixels] for obj in objects]
+    require(len(observed) == len(ids), '낙하 물체와 남은 물체의 작업대 위치 확인 필요')
+    # First account for each undisturbed object at its original location.
+    for n in ids:
+        if n == number:
+            continue
+        reference = clouds[n-1]
+        nearby = [k for k, c in enumerate(observed)
+                  if np.linalg.norm(c.mean(0)-reference.mean(0)) < .005]
+        require(len(nearby) == 1, '낙하 후 남은 물체 위치 변경')
+        check_scene([reference], [observed.pop(nearby[0])], filter_surface=True)
+    landed, = observed
+    shift = landed.mean(0)-clouds[number-1].mean(0)
+    plane = np.asarray(config['plane'])
+    require(abs(shift[2]-shift[:2] @ plane[:2]) < .005, '낙하 물체의 작업대 안착 미확인')
+    reference = clouds[number-1]+shift
+    check_scene([reference], [landed], filter_surface=True)
+    expected = [reference if n == number else clouds[n-1] for n in ids]
+
+    def verify_table():
+        return verify_live(camera, motion.node, config, expected)
+
+    median, recent = verify_table()
+    landed_model = np.vstack((models[number]+shift*1000, landed*1000))
+    obstacles = np.vstack([np.asarray(unassigned).reshape(-1, 3)*1000, landed_model,
+                           *models.values(), *(c*1000 for c in median+recent)])
+    solids = project.solids()
+    check_opening('낙하 후 개방', pose, solids)
+    for angle in np.linspace(0, .93, 95):
+        require(min(clearance(pose, plane, obstacles, parts(angle))) >= MARGIN,
+                '낙하 후 그리퍼 개방 여유 부족')
+
+    def opened():
+        require(not motion.stop.is_set(), '중단 요청')
+        require(gripper_state(send) == 1 and opening(send) >= 98, 'AG95 완전 열림 필요')
+
+    # Gain clearance vertically before using the ordinary checked home planner.
+    vertices = np.vstack(list(parts(0)))
+    lowest = pose[2, 3]*1000 + np.min(vertices @ pose[2, :3])
+    rise = (max(110., obstacles[:, 2].max()+55.)-lowest)/1000
+    lift = None
+    if rise > .001:
+        goal = pose.copy()
+        goal[2, 3] += rise
+        lift, _ = plan_leg(motion, planner.cart, planner.fk, joints, goal, 0., rise)
+        jt = lift.joint_trajectory
+        path = np.asarray([pt.positions for pt in jt.points])[:, [jt.joint_names.index(j) for j in JOINTS]]
+        check_open_path(path, lowest/1000+.219, plane=plane, obstacles=obstacles,
+                        motion=motion, fk=planner.fk, solids=solids)
+    verify_table()
+    require(not motion.stop.is_set(), '중단 요청')
+    current_pose, current_joints = stationary_pose(motion)
+    pose_check(current_pose, pose)
+    require(np.max(abs(current_joints-joints)) < .001, '낙하 복구 시작 자세 변경')
+    grip(send, reopen_dropped=True)
+    opened()
+    if lift is not None:
+        execute_once(motion, lift, opened)
+        wait_arrival(motion, goal, opened)
+    _, joints = stationary_pose(motion, guard=opened)
+    if np.max(abs(joints-sorter.start)) >= .0005:
+        home, verify = plan_home(motion, camera, sorter.pub, config, joints, sorter.start)
+        verify()
+        opened()
+        execute_once(motion, home, opened)
+    wait_arrival(motion, sorter.front, opened)
+    verify_table()
+    opened()
+    models[number] = landed_model
+    clouds[number-1] = reference
+    sorter.entry = sorter.buffer = None
+
+
 def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=None, sorting=False, project=None):
     batch = number is None
     print(folder, '| 전체 자동 선택' if batch else f'| 육각기둥 파지 대상 {number}번', flush=True)
-    plane, models, matches = review(folder, number, False, execution=execute, batch=batch)
+    recovery = project is not None and sorting and execute and batch
+    plane, models, matches = review(folder, number, False, execution=execute, batch=batch,
+                                    **({'allow_missing': True} if recovery else {}))
     order = batch_order(folder, models) if batch else [number]
-    require(order and all(matches.get(i) for i in order), '물체 판정 또는 파지 후보 없음')
+    require(order and (recovery or all(matches.get(i) for i in order)), '물체 판정 또는 파지 후보 없음')
     config = json.loads((folder/'workspace.json').read_text())
     inspect_ids = bottom.pending(folder, models) if batch else set()
     if sorting:
@@ -365,6 +454,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
     if live_check:
         edge_mask = depth_evidence(depth)[0]
         edges = [points[obj.pixels][edge_mask[obj.pixels]] for obj in objects]
+    if live_check or recovery:
         clouds = [points[obj.pixels] for obj in objects]
     require(sorted(models) == list(range(1, len(objects)+1)), '스캔 물체 ID 불일치')
     with np.load(folder/'front.npz') as scan:
@@ -381,17 +471,32 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         # Wrist cross-validation needs the saved front viewpoint for every pick.
         linked = batch and not sorting and not live_check and len(order) > 1
         entry = None
+        unavailable = {}
         for i in order:
+            if stop is not None and stop.is_set():
+                raise ValueError('중단 요청')
+            if recovery and not matches.get(i):
+                unavailable[i] = '복원 파지점 없음'
+                continue
             return_front = not linked or i == order[-1]
             entries[i] = (entry, return_front)
             print(f'물체 {i} 계획 중', flush=True)
-            display, legs, width, sign = plan_cycle(
-                node, start, front, matches[i], plane, models[i],
-                entry=entry, return_front=return_front, **inspect_options(i))
+            try:
+                display, legs, width, sign = plan_cycle(
+                    node, start, front, matches[i], plane, models[i],
+                    entry=entry, return_front=return_front, **inspect_options(i))
+            except NoApproach as exc:
+                if not recovery or (stop is not None and stop.is_set()):
+                    raise
+                unavailable[i] = str(exc)
+                continue
             validate_legs(legs, return_front=return_front)
             entry = None if return_front else end_state(legs)
             plans[i] = (legs, width, sign)
             displays.append(display)
+        if unavailable:
+            order = list(plans)
+            inspect_ids.intersection_update(order)
         if not sorting:
             publish_paths(pub, displays)
         for i, (_, width, sign) in plans.items():
@@ -407,6 +512,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
         feedback = FlangeFeedback(node.get_clock(), use_rpc=True, retry_slow_sample=True,
                                   log_dir=folder, mode='execute')
         motion = Replay(node, feedback)
+        motion.recover_slow_rpc = True
         if stop is not None:
             motion.stop = stop
         sorter = Sorter(node, codes, motion, config, start, front, pub, confirm, project=project) if sorting else None
@@ -445,15 +551,18 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
 
         planner = None
         completed = []
-        from project_run import DeferNormal
+        from project_run import NoPlacement
+        from packing import BUFFER
+        for number, reason in unavailable.items():
+            require(not motion.stop.is_set(), '중단 요청')
+            project.skip(number, reason)
         queue = list(order)
-        deferred = set()
         while queue:
             i = queue.pop(0)
             seq = order.index(i)
             legs, width, sign = plans[i]
             entry, return_front = entries[i]
-            print(f'물체 {i} 시작 ({len(completed)+1}/{len(order)})', flush=True)
+            print(f'물체 {i} 시작 ({seq+1}/{len(order)})', flush=True)
 
             def validate_scene():
                 if i in inspections:
@@ -525,28 +634,34 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                 else:
                     try:
                         transfer = project.prepare(sorter, *args, width)
-                    except DeferNormal as exc:
-                        if i in deferred or motion.stop.is_set():
-                            raise
+                    except NoPlacement as exc:
+                        require(not motion.stop.is_set(), '중단 요청')
                         if sorter.entry is not None:
                             from sort_transfer import verify_empty
                             verify_empty(legs[5][3], project.solids())
                             sorter.before_survey(legs, displays[seq], send)
-                        deferred.add(i)
-                        queue.append(i)
-                        if pending:
-                            pending.append(pending.pop(0))
-                        print(f'물체 {i} | {exc} | 같은 회차 나머지 처리 후 재탐색', flush=True)
-                        continue
-                    except ValueError as exc:
-                        if not str(exc).startswith('버퍼 배치 불가'):
-                            raise
-                        sorter.before_survey(legs, displays[seq], send)
-                        next_pick, sorter.next_pick = sorter.next_pick, None
-                        if not project.unload(sorter, planner, send, np.vstack([scene_for(i),models[i]]), early=True):
-                            raise
-                        sorter.next_pick = next_pick
-                        transfer = project.prepare(sorter, *args, width)
+                        require(not motion.stop.is_set(), '중단 요청')
+                        reason = exc
+                        # A full buffer can sometimes be freed before giving up.
+                        if exc.zone == BUFFER and any(
+                                r['code'].startswith('F') for r in project.in_zone(BUFFER)):
+                            next_pick, sorter.next_pick = sorter.next_pick, None
+                            freed = project.unload(sorter, planner, send,
+                                                   np.vstack([scene_for(i),models[i]]), early=True)
+                            sorter.next_pick = next_pick
+                            if freed:
+                                sorter.buffer = None
+                                try:
+                                    transfer = project.prepare(sorter, *args, width)
+                                except NoPlacement as retry:
+                                    reason = retry
+                                else:
+                                    reason = None
+                        if reason is not None:
+                            require(not motion.stop.is_set(), '중단 요청')
+                            project.skip(i, reason)
+                            pending = pending[1:]
+                            continue
 
                 entry = sorter.entry
 
@@ -556,6 +671,7 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
 
             blocked = np.empty((0, 3))
             replacement = None
+            missed = False
             while True:
                 try:
                     opts = {'inspection': (inspections[i], photograph)} if i in inspections else {}
@@ -567,6 +683,51 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                                   mode=f'{sign*30:+d}° 경사' if sign else '수직',
                                   confirmed=batch and replacement is None, replacement=replacement,
                                   entry=entry, return_front=return_front, **opts)
+                    break
+                except DroppedLoad as exc:
+                    active = project.data.get('inflight') if recovery else None
+                    if (not active or active.get('scan') != folder.name
+                            or active.get('number') != i or motion.stop.is_set()):
+                        raise
+                    print(f'물체 {i} 낙하 · 작업대 재확인 및 복귀 경로 계획', flush=True)
+                    recover_drop(sorter, planner, send, i, clouds, completed, models, unassigned, project)
+                    require(not motion.stop.is_set(), '중단 요청')
+                    project.skip(i, exc, dropped=True)
+                    pending = pending[1:]
+                    missed = True
+                    break
+                except EmptyClose as exc:
+                    if (not recovery or motion.stop.is_set()
+                            or project.data.get('inflight') != dict(scan=folder.name, number=i)):
+                        raise
+                    # The failed item remains an obstacle. Never reuse this recovery
+                    # for a dropped load, an ambiguous close or a transfer failure.
+                    from sort_transfer import verify_empty
+                    remaining = [c for j,c in enumerate(clouds,1) if j not in completed]
+                    verify_live(sorter.fixed, node, config, remaining)
+                    for leg in legs[4:6]:
+                        verify_empty(leg[3], project.solids())
+                    def empty_guard():
+                        require(not motion.stop.is_set(), '중단 요청')
+                        require(gripper_state(send) == 1 and opening(send) >= 98, '개방 상태 변경')
+                    pose, joints = stationary_pose(motion)
+                    pose_check(pose, legs[1][1])
+                    jt = legs[4][3].joint_trajectory
+                    initial = np.asarray(jt.points[0].positions)[[jt.joint_names.index(j) for j in JOINTS]]
+                    require(np.max(abs(joints-initial)) < .005, '빈 그리퍼 후퇴 연결 불일치')
+                    require(not motion.stop.is_set(), '중단 요청')
+                    grip(send, reopen_empty=True)
+                    for _, goal, _, trajectory in legs[4:6]:
+                        empty_guard()
+                        execute_once(motion, trajectory, empty_guard)
+                        wait_arrival(motion, goal, empty_guard)
+                    empty_guard()
+                    verify_live(sorter.fixed, node, config, remaining)
+                    require(not motion.stop.is_set(), '중단 요청')
+                    sorter.entry = None
+                    missed = True
+                    project.skip(i, exc, missed=True)
+                    pending = pending[1:]
                     break
                 except CandidateBlocked as exc:
                     # Only raised by the stationary wrist/pad check in validate_scene.
@@ -586,17 +747,25 @@ def run_tilt(folder, number, *, execute, live_check=False, confirm=None, stop=No
                         pending[0] = (i, legs[0][1], legs[1][1])
                     replacement = lambda: publish_paths(pub, [display])
 
+            if missed:
+                continue
             if inspection_result is not None:
                 bottom.record(folder, i, inspection_result, expected=codes[i] if sorting else 'unknown')
             completed.append(i)
             pending = pending[1:]
             print('완료한 물체', completed, flush=True)
         if project is not None:
-            if project.data['count']==project.data['target']:
-                project.unload(sorter,planner,send,np.asarray(unassigned).reshape(-1,3)*1000)
+            require(not motion.stop.is_set(), '중단 요청')
+            if project.data['count']==project.data['target'] and project.in_zone(BUFFER):
+                if planner is None:
+                    planner = Planner(node)
+                    planner.wait = motion.wait
+                remaining = np.vstack([np.asarray(unassigned).reshape(-1,3)*1000,
+                                       *(p for j,p in models.items() if j not in completed)])
+                project.unload(sorter,planner,send,remaining)
             project.finish()
         if batch:
-            print('전체 물체 처리 및 정면 복귀 완료')
+            print('회차 처리 및 정면 복귀 완료' if recovery else '전체 물체 처리 및 정면 복귀 완료')
     finally:
         if motion is not None:
             motion.stop.set()

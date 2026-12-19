@@ -152,6 +152,10 @@ def check_closure(pose, plane, others):
             f'전체 개폐 범위 간섭 | 바닥 {floor:.1f} mm, 주변 {gap:.1f} mm')
 
 
+class NoApproach(ValueError):
+    """Every candidate was rejected before execution."""
+
+
 def plan_cycle(node, start, front, choices, plane, payload, *, planner=None,
                entry=None, return_front=True, inspect_path=None):
     require(choices, '검사 통과 후보 없음')
@@ -175,11 +179,13 @@ def plan_cycle(node, start, front, choices, plane, payload, *, planner=None,
                     inspected.add(sign)
                     inspect_path(planner, display, legs)
             except ValueError as exc:
+                if str(exc) in ('중단 요청', 'Stopped by operator'):
+                    raise
                 print(f'{mode} | 손목 반전 {flip < 0} | {exc}')
                 continue
             print(f'{mode} 선택 | 예상 폭 {width:.1f} mm')
             return display, legs, width, sign
-    raise ValueError('검증된 접근 경로 없음')
+    raise NoApproach('검증된 접근 경로 없음')
 
 
 def publish_paths(pub, displays):

@@ -13,7 +13,7 @@ import bottom_label
 import loading_collision as collision
 from camera import DEPTH_FRAMES, median_depth
 from packing import LOADING_GAP_MM
-from pick_one import (held_path, JAW, JOINTS, check_held, grip, gripper_state, opening,
+from pick_one import (SinglePointPathError, held_path, JAW, JOINTS, check_held, grip, gripper_state, opening,
                       plan_leg, pose_check, require, wait_arrival)
 from scanning import FEEDBACK_TIMEOUT, execute_once, retry_read, stationary_pose
 from tilt_geometry import MARGIN, clearance, parts
@@ -147,13 +147,34 @@ def recover_floor(camera, depth, config, *, stacked=False, repick=False,
     return np.vstack((floor[blocked], elevated[nearby]))*1000
 
 
+class DepthTimeout(ValueError):
+    """No recent complete depth batch at the stationary destination."""
+
+
 def read_depth(camera, motion, frames=None):
+    for attempt in range(4):
+        batch = [] if frames is not None else None
+        try:
+            depth = _read_depth(camera, motion, batch)
+        except DepthTimeout as exc:
+            if attempt == 3 or motion.stop.is_set():
+                raise
+            print(f'{exc} | 새 깊이 영상 재수신 {attempt+1}/3', flush=True)
+            continue
+        if frames is not None:
+            frames.extend(batch)
+        return depth
+
+
+def _read_depth(camera, motion, frames):
     clock = motion.node.get_clock()
     after = clock.now().nanoseconds
     deadline = time.monotonic()+6
     depths = []
     while len(depths) < DEPTH_FRAMES:
-        require(not motion.stop.is_set() and time.monotonic() < deadline, '목적지 깊이 수집 중단')
+        require(not motion.stop.is_set(), '중단 요청')
+        if time.monotonic() >= deadline:
+            raise DepthTimeout('목적지 깊이 수신 시간 초과')
         pair = camera.read(after_ns=after)
         if pair is None:
             time.sleep(.01)
@@ -162,7 +183,8 @@ def read_depth(camera, motion, frames=None):
             frames.append(pair)
         depths.append(pair[1])
         after = camera.stamp_ns+1
-    require(abs(clock.now().nanoseconds-after) < 500_000_000, '목적지 깊이 지연')
+    if abs(clock.now().nanoseconds-after) >= 500_000_000:
+        raise DepthTimeout('목적지 깊이 지연')
     return median_depth(depths)
 
 
@@ -461,7 +483,7 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
 
 
 def _plan_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
-                move, *, bypass, direct, next_pick, search, verified):
+                move, *, bypass, direct, next_pick, search, verified, retry_lift=False):
     solids = collision.SolidIndex(area.solids)
     tool_gap = LOADING_GAP_MM if name == BOX else 0.
     grasp = legs[1][1]
@@ -490,6 +512,8 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
                  np.linalg.norm(load[:,:2]-waypoints[0],axis=1).max())
     highest = max(floor_z, placed[:,2].max(), corridor_height(obstacles, waypoints, radius))
     transit_z = max(.17, (highest+50)/1000, restored_z)
+    if retry_lift:
+        transit_z += .001  # Raise the entire cruise by 1 mm, preserving the drop pose.
     route = poses_for(move, legs, transit_z, src_z, front, bypass=bypass)
     if next_pick is not None:
         route[7] = trial[7]
@@ -515,7 +539,16 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
         distance = np.linalg.norm(prev[:3,3]-goal[:3,3])
         transit = index in (1, 2) or index >= 5
         key = (index, label, tuple(joints), tuple(goal.flat), angle, distance, transit)
-        tr, joints = search.leg(plan_leg, planner, joints, goal, angle, distance, transit=transit)
+        try:
+            tr, joints = search.leg(plan_leg, planner, joints, goal, angle, distance, transit=transit)
+        except SinglePointPathError:
+            if retry_lift or index != 0 or not prefix or not 0 < distance < .001:
+                raise
+            print(f'검사 후 상승 {distance*1000:.3f} mm | 궤적 점 1개, 이송 높이 1 mm 높여 재계획',
+                  flush=True)
+            return _plan_route(planner, name, area, plane, payload, others, start, front,
+                               display, legs, extra, move, bypass=bypass, direct=direct,
+                               next_pick=next_pick, search=search, verified=verified, retry_lift=True)
         pose_check(flange(joints), goal)
         leg = (label, goal, angle, tr)
         if key not in verified:
@@ -665,7 +698,7 @@ def run_survey(motion, send, fixed, config, display, checks, start, q, goal, fro
     return obstacles
 
 
-def survey_floor(sorter, planner, send, box, center, solids):
+def survey_floor(sorter, planner, send, box, center, solids, *, inspect=None):
     """Inspect a missing loading footprint before pickup, returning to the same joints."""
     from front_return import plan_home
     from scanning import DisplayTrajectory
@@ -701,8 +734,10 @@ def survey_floor(sorter, planner, send, box, center, solids):
         return None
     sorter.pub.publish(display)
     approve(sorter.confirm, '빈 그리퍼로 적재함 바닥을 촬영한 뒤 출발 자세로 복귀합니다.')
+    def capture():
+        return inspect(goal) if inspect is not None else wrist_roof(sorter.wrist, motion, goal)
     return run_survey(motion, send, sorter.fixed, sorter.config, display, checks, start, q,
-                      goal, front, lambda: wrist_roof(sorter.wrist, motion, goal))
+                      goal, front, capture)
 
 
 def survey(motion, pub, confirm, send, fixed, config, wrist, start, front, *, frames=None,

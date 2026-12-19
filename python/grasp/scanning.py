@@ -23,7 +23,7 @@ from camera import Camera, WorktableScanCamera, ROOT, DEPTH_FRAMES, median_depth
 import workspace
 
 sys.path.insert(0, str(ROOT / "calibration/eye_in_hand"))
-from handeye_motion import JOINTS, Replay, plan_request
+from handeye_motion import JOINTS, JointStatePending, Replay, plan_request
 from wrist_handeye import FlangeFeedback
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +52,7 @@ class CameraTimeout(ValueError):
 
 
 FEEDBACK_TIMEOUT = 8.
+EXTRA_FEEDBACK_WINDOWS = 3
 
 
 def stationary_pose(motion, *, guard=None, timeout=FEEDBACK_TIMEOUT, settling=False):
@@ -65,16 +66,38 @@ def retry_read(motion, read, timeout, *, guard=None, settling=False):
     last = None
     timing = getattr(getattr(motion, 'feedback', None), 'timing', None)
     retries = 0
+    feedback = getattr(motion, 'feedback', None)
+    extend = (getattr(motion, 'recover_slow_rpc', False) is True
+              and timeout == FEEDBACK_TIMEOUT)
+    slow_start = getattr(feedback, 'slow_samples', 0)
+    extensions = 0
+    pending_joints = False
 
     def remaining():
+        nonlocal deadline, extensions, slow_start
         if motion.stop.is_set():
             raise ValueError("중단 요청")
         left = deadline - time.monotonic()
         if left <= 0:
+            # Initial ROS discovery and slow RPC reads share a single retry budget.
+            slow_rpc = extend and feedback_gap(last) and feedback.slow_samples > slow_start
+            if (timeout == FEEDBACK_TIMEOUT and extensions < EXTRA_FEEDBACK_WINDOWS
+                    and (pending_joints or slow_rpc) and left > -timeout):
+                extensions += 1
+                deadline += timeout
+                slow_start = getattr(feedback, "slow_samples", 0)
+                if timing:
+                    timing.event('wait_extended', window=extensions, retries=retries,
+                                 slow_samples=slow_start, last_error=last)
+                source = "/joint_states 수신 대기" if pending_joints else "FR5 응답 지연"
+                print(f"{source} | 정지 피드백 자동 재확인 {extensions}/{EXTRA_FEEDBACK_WINDOWS}",
+                      flush=True)
+                return left + timeout
             reason = f" | {last}" if last else ""
+            elapsed_limit = timeout * (1 + extensions)
             if timing:
-                timing.event('timeout', timeout_s=timeout, retries=retries, last_error=last)
-            raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {timeout:g}초 초과{reason}")
+                timing.event('timeout', timeout_s=elapsed_limit, retries=retries, last_error=last)
+            raise FeedbackTimeout(f"FR5 정지 피드백 복구 시간 초과 | {elapsed_limit:g}초 초과{reason}")
         return left
 
     while True:
@@ -85,12 +108,14 @@ def retry_read(motion, read, timeout, *, guard=None, settling=False):
         try:
             value = read()
         except ValueError as exc:
-            waiting = str(exc) == "Waiting for /joint_states containing j1 through j6"
+            pending_joints = isinstance(exc, JointStatePending)
             moving = settling and str(exc) == "Flange moving: wait until stationary"
-            if not moving and not waiting and not feedback_gap(exc):
+            if not moving and not pending_joints and not feedback_gap(exc):
                 raise
+            if moving:
+                extend = False
             if last is None:
-                print(f"FR5 정지 자세 재확인 중 | 최대 {timeout:g}초 | {exc}", flush=True)
+                print(f"FR5 정지 자세 재확인 중 | {timeout:g}초 | {exc}", flush=True)
             last = str(exc)
             retries += 1
             if timing:
@@ -115,6 +140,7 @@ class ReturnUnverified(ValueError):
 
 
 class ScanReplay(Replay):
+    recover_slow_rpc = False
     feedback_guard = None
 
     def measured(self, *, timeout=FEEDBACK_TIMEOUT):
@@ -288,25 +314,55 @@ def preview(motion, client, publisher, poses, start, minimum_z, label_scene, *, 
     return targets, routes
 
 
+def synchronized_read(motion, view, after, read):
+    """Retry only stationary image acquisition, never the trajectory or gripper."""
+    timing = getattr(motion.feedback, 'timing', None)
+    retries = 0
+    while not motion.stop.is_set():
+        try:
+            result = read(after)
+        except ValueError as exc:
+            if not (isinstance(exc, ImageFeedbackTimeout) or feedback_gap(exc)):
+                raise
+            if motion.stop.is_set():
+                break
+            retries += 1
+            after = max(after + 1, motion.node.get_clock().now().nanoseconds)
+            if timing:
+                timing.event('image_retry', view=view, attempt=retries, after_ns=after, error=str(exc))
+            print(f"{view} | 영상·FR5 동기화 재시도 {retries}회 · 이동 없이 새 영상 수집 | {exc}",
+                  flush=True)
+            continue
+        if motion.stop.is_set():
+            break
+        if retries:
+            if timing:
+                timing.event('image_recovered', view=view, retries=retries)
+            print(f"{view} | 영상·FR5 동기화 복구 · 촬영 계속", flush=True)
+        return result
+    raise ValueError("중단 요청")
+
+
 def capture(camera, feedback, after, expected, stop, *, label_view=False):
     deadline = time.monotonic()+6
     misses = 0
-    slow_start = feedback.slow_samples if label_view else 0
+    slow_start = feedback.slow_samples
     reason = "RGB 또는 정렬 깊이 수신 실패"
     while time.monotonic() < deadline:
         if stop.is_set():
             raise ValueError("중단 요청")
         # Keep frames that arrive while at_rest waits for post-image feedback.
         # Inspect them in timestamp order instead of jumping to the newest image.
-        pair = camera.read(after_ns=after) if label_view else camera.read(latest=True)
+        pair = camera.read(after_ns=after)
         if pair is None or camera.stamp_ns < after:
             time.sleep(.02)
             continue
         try:
             flange, joints = feedback.at_rest(camera.stamp_ns)
         except ValueError as exc:
-            if label_view and not feedback_gap(exc):
+            if not feedback_gap(exc):
                 raise
+            after = camera.stamp_ns + 1
             misses += 1
             reason = str(exc)
             continue
@@ -317,7 +373,7 @@ def capture(camera, feedback, after, expected, stop, *, label_view=False):
             reason = "유효 깊이 부족"
             continue
         return image, depth, flange, joints
-    if label_view and feedback_gap(reason):
+    if feedback_gap(reason):
         slow = feedback.slow_samples - slow_start
         detail = f'동기화 실패 {misses}장, FR5 40ms 초과 {slow}회'
         if slow:
@@ -384,9 +440,10 @@ def timed_burst(camera, motion, after, target, config, minimum_z, *, colors=None
     # A lost feedback interval cannot be recovered for old frame timestamps.
     for attempt in range(2):
         try:
-            return worktable_burst(camera, motion, after, target, config, minimum_z, colors=colors)
-        except ValueError as exc:
-            if attempt or motion.stop.is_set() or not (isinstance(exc, WorktableTimeout) or feedback_gap(exc)):
+            return synchronized_read(motion, "작업대", after, lambda stamp: worktable_burst(
+                camera, motion, stamp, target, config, minimum_z, colors=colors))
+        except WorktableTimeout as exc:
+            if attempt or motion.stop.is_set():
                 raise
             print(f"{exc} | 정지 상태에서 작업대 새 영상 재수집 1/1", flush=True)
             after = motion.node.get_clock().now().nanoseconds
@@ -590,7 +647,8 @@ def scan(motion, fixed, wrist, plans, config, minimum_z, *, realign=None, routes
             if routes:
                 recheck_routes(folder, config, routes, motion.stop)
         after = motion.node.get_clock().now().nanoseconds
-        sample = capture(wrist, motion.feedback, after, target, motion.stop)
+        sample = synchronized_read(motion, name, after, lambda stamp: capture(
+            wrist, motion.feedback, stamp, target, motion.stop))
         if name == "front":
             captured_front = sample[2], sample[3]
         save_view(folder, name, wrist, sample, sample[2] @ wrist_transform())

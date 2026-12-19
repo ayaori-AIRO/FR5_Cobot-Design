@@ -416,7 +416,7 @@ class LoadingPolicyTest(unittest.TestCase):
         self.assertTrue(needs_wrist(row,[dict(row,center=[-90,0],top=300)],config))
         self.assertFalse(needs_wrist(row,[dict(row,center=[90,0],top=300)],config))
 
-    def test_floor_reservation_ends_after_five_heavy(self):
+    def test_normal_still_stacks_after_five_heavy(self):
         from project_run import rank_loading
         region = np.array([[-200,-200],[200,-200],[200,200],[-200,200]])
         lower = dict(unit('B4','H1'),z=0,top=70)
@@ -427,7 +427,7 @@ class LoadingPolicyTest(unittest.TestCase):
         self.assertIs(plans[0],stack)
         rank_loading(plans,region,None,[lower]+[dict(lower,center=[x,y])
                      for x in (-120,120) for y in (-120,120)])
-        self.assertIs(plans[0],floor)
+        self.assertIs(plans[0],stack)
 
     def test_remove_isolated_only_after_two_clear_readings(self):
         from types import SimpleNamespace

@@ -290,11 +290,33 @@ class PlacementTest(unittest.TestCase):
     def test_stable_partial_roof_requires_fresh_support_before_stacking(self):
         a,_ = self.partial_roofs()
         plane = np.zeros(3)
-        row = measure_box_roof(item(),plane,[],iter([a]*4).__next__)
+        row = measure_box_roof(item(),plane,[],iter([a,a]).__next__)
         self.assertTrue(row['roof_recheck'])
-        self.assertEqual(recheck_roofs([row],a,plane),{2})
+        self.assertEqual(recheck_roofs([row],a,plane),set())
         self.assertEqual(recheck_roofs([row],cloud(x=7),plane),{2})
         self.assertEqual(recheck_roofs([row],cloud(),plane),set())
+
+    def test_small_visible_roof_keeps_priority_and_requires_real_support(self):
+        from sort_transfer import Area
+        job = Project.__new__(Project)
+        job.rows, job.preferred = [], {}
+        job.data = dict(count=0,inflight={'number':2})
+        sorter = SimpleNamespace(box_config=CONFIG,box=None,motion=None)
+        plane = np.zeros(3)
+        for half_span, can_stack in [(14,True), (8,False)]:
+            job.rows.clear()
+            job.data = dict(count=0,inflight={'number':2})
+            pts = cloud()
+            pts = pts[(np.abs(pts[:,:2]) <= half_span).all(axis=1)]
+            with patch.object(job,'save'), patch('sort_transfer.observe',return_value=pts) as read:
+                job.commit(item(code='N0'),sorter)
+            self.assertEqual(read.call_count,2)
+            self.assertTrue(job.rows[0]['roof_recheck'])
+            self.assertFalse(job.rows[0].get('stack_locked'))
+            plans = job.candidates(item(id=3,code='N0'), BOX, Area(CONFIG,pts), plane,
+                                   cloud(), lambda *_: None)
+            first = next(plans,None)
+            self.assertEqual(bool(first and first[1]['z']), can_stack)
 
     def test_partial_roof_retry_is_bounded_and_rejects_motion(self):
         a,b = self.partial_roofs()

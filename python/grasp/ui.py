@@ -475,13 +475,18 @@ class Console(QMainWindow):
         self.totals.setText(f"{mode}    공급 {data.get('count',0)}/{data.get('target',self.target.value())}    "
                             f"적재 {len(packed)}    버퍼 {len(held)} (라벨 미확인 {unresolved})    미배치 {len(data.get('pending',[]))}")
         if not sim:
+            failed = data.get('failed', [])
+            missed = sum(r['status'] == '파지 실패' for r in failed)
+            dropped = sum(r['status'] == '낙하' for r in failed)
+            self.totals.setText(self.totals.text()+f'    이송 불가 {len(failed)-missed-dropped} · 파지 실패 {missed} · 낙하 {dropped}')
             counts = [f"{name} {sum(r['code'].startswith(k) for r in packed+held)}/{target}"
                       for k,name,target in [('N','일반',12),('H','중량',5),('F','취급주의',5)]]
             self.totals.setText(self.totals.text()+'    '+' · '.join(counts))
         self.inventory.setPlainText('\n'.join(
             [f"{p['zone']}  #{p['id']}  {p['shape']}  {p['code']}  {p['top']:.0f} mm"
              + (" · 추가 적재 금지" if p.get("stack_locked") else "") for p in packed+held]
-            + [f"보류  #{p['id']}  {p['shape']}  {p['code']}" for p in data.get('pending',[])]))
+            + [f"보류  #{p['id']}  {p['shape']}  {p['code']}" for p in data.get('pending',[])]
+            + [f"{p['status']}  #{p['id']}  {p['code']}  {p['reason']}" for p in data.get('failed', [])]))
         if self.box_scene is not None and self.loading_config:
             self.box_scene.data = packing_scene(self.loading_config, packed, show_support)
             self.box_scene.redraw()
@@ -515,6 +520,9 @@ class Console(QMainWindow):
         self.project = True
         self.show_inventory(state)
         self.required = min(3,state['target']-state['count'])
+        if state.get('clear_table'):
+            self.start('resupply', f'clear-{self.required}')
+            return
         self.initial_deadline = time.monotonic() + 10
         self.start('initial_supply', str(self.required))
 
@@ -549,13 +557,16 @@ class Console(QMainWindow):
             left = data['target']-data['count']
             if left > 0:
                 self.required = min(3,left)
+                if data.get('clear_table'):
+                    self.start('resupply', f'clear-{self.required}')
+                    return
                 self.resume_at = time.monotonic()+15
                 self.supply_timer.start(200)
                 self.countdown()
             else:
                 self.project = False
                 self.tabs.setCurrentIndex(2)
-                self.report('공급 종료 · 적재 현황에서 버퍼 잔여 수량을 확인하세요.')
+                self.report('공급 종료 · '+self.totals.text())
         else:
             self.project = False
 

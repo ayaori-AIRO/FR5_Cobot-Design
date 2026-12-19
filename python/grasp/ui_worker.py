@@ -1,4 +1,5 @@
 """Isolated Qt worker. Only a matching response to a pending request permits motion."""
+import faulthandler
 import json
 import os
 from pathlib import Path
@@ -284,7 +285,19 @@ def review_copy(folder, output):
         render(Path(temp), output)
 
 
-def check_supply(count, control, *, resupply):
+def table_clear(points, depth, config):
+    """Missing depth cannot establish removal of a failed item."""
+    import numpy as np
+    import cv2
+    region = cv2.fillConvexPoly(np.zeros(points.shape[:2], np.uint8),
+                                np.int32(config['corners']), 1).astype(bool)
+    plane = np.asarray(config['plane'])
+    cloud = points[region]
+    heights = cloud[:,2]-cloud[:,:2]@plane[:2]-plane[2]
+    return len(cloud) > 0 and np.mean((depth[region] > 0) & (abs(heights) < .015)) >= .90
+
+
+def check_supply(count, control, *, resupply, clear=False):
     if count not in (1, 2, 3):
         raise ValueError('잘못된 공급 수량')
     import scanning as sc
@@ -294,7 +307,11 @@ def check_supply(count, control, *, resupply):
     try:
         camera = sc.Camera(node,depth_only=True,queue_size=sc.DEPTH_FRAMES)
         seen = 0
+        not_before = time.monotonic()+15 if clear else 0
+        if clear:
+            print('남은 물체 제거 대기 · 빈 작업대 확인 후 공급하세요.', flush=True)
         previous = None
+        gaps = 0
         after = node.get_clock().now().nanoseconds
         start = time.monotonic()
         frames = []
@@ -303,7 +320,14 @@ def check_supply(count, control, *, resupply):
             pair = camera.read(after_ns=after)
             if pair is None:
                 if time.monotonic()-start > 8:
-                    raise ValueError('작업대 깊이 수신 시간 초과')
+                    if not resupply or gaps >= 3:
+                        raise ValueError('작업대 깊이 수신 시간 초과')
+                    gaps += 1
+                    seen = 0
+                    frames.clear()
+                    after = node.get_clock().now().nanoseconds
+                    start = time.monotonic()
+                    print(f'공급 확인 · 작업대 깊이 재수신 {gaps}/3', flush=True)
                 continue
             start = time.monotonic()
             after = camera.stamp_ns+1
@@ -312,9 +336,20 @@ def check_supply(count, control, *, resupply):
                 config = sc.workspace.load(camera)
                 if not config:
                     raise ValueError('작업대 영역 설정 확인 필요')
-                _, objects = segment(camera,sc.median_depth(frames),config)
+                gaps = 0
+                depth = sc.median_depth(frames)
+                points, objects = segment(camera,depth,config)
                 frames.clear()
                 detected = len(objects)
+                if clear:
+                    seen = seen+1 if not detected and table_clear(points, depth, config) else 0
+                    if seen >= 2:
+                        clear = False
+                        seen = 0
+                        print(f'빈 작업대 확인 · {count}개 공급 대기', flush=True)
+                    continue
+                if time.monotonic() < not_before:
+                    continue
                 if detected != previous:
                     state = '공급 대기' if detected != count else '수량 확인 중'
                     print(f'작업대 {state} · {detected}/{count}개', flush=True)
@@ -343,6 +378,8 @@ def main(action, output, source):
     if action in ('jaw_open', 'jaw_close'):
         return control_jaw(control, 100 if action == 'jaw_open' else 0)
     if action in ('initial_supply', 'resupply'):
+        if action == 'resupply' and source.startswith('clear-'):
+            return check_supply(int(source[6:]), control, resupply=True, clear=True)
         return check_supply(int(source), control, resupply=action == 'resupply')
     if action == 'simulate':
         from packing_sim import Simulation
@@ -394,8 +431,22 @@ def main(action, output, source):
         raise ValueError('지원하지 않는 작업')
 
 
+def enable_crash_trace(folder):
+    """Keep the stream open until worker exit, including native module teardown."""
+    path = folder / f'execute_fault_{time.time_ns()}_{os.getpid()}.log'
+    try:
+        stream = path.open('x')
+    except OSError:
+        faulthandler.enable(all_threads=True)
+        return None
+    faulthandler.enable(file=stream, all_threads=True)
+    return stream
+
+
 if __name__ == '__main__':
     try:
+        if sys.argv[1] == 'execute':
+            crash_stream = enable_crash_trace(Path(sys.argv[3]))
         main(sys.argv[1], Path(sys.argv[2]), sys.argv[3])
     except Exception as exc:
         event('error', str(exc))

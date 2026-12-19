@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 
 DEFAULT_TARGET = 22
+MAX_NORMAL_LAYERS = 4
 SIZES = dict(B1=(70,45,40), B2=(80,42,45), B3=(72,58,55), B4=(66,66,70),
              B5=(76,56,45), B6=(60,60,110), C1=(50,80), C2=(64,60),
              C3=(72,110), C4=(80,45), HEX1=(52,70), HEX2=(62,50), HEX3=(69,90))
@@ -519,6 +520,9 @@ def checked_stack(rows, region, measured=None, *, post_release=False):
     bases, columns = {}, {}
     for i in sorted(range(len(rows)), key=lambda j: rows[j]['z']):
         columns[i] = {i}
+        # A bridge counts as one layer above its deepest supporting column.
+        report[i]['layer'] = (1 + max(report[j]['layer'] for j in report[i]['parts'])
+                              if rows[i]['z'] else 1)
         if rows[i]['z']:
             for j in report[i]['parts']:
                 columns[i].update(columns[j])
@@ -594,7 +598,7 @@ def insertion_blocked(poly, z, obstacles):
 
 
 def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject=None,
-            floor_cache=None):
+            floor_cache=None, normal_layers=MAX_NORMAL_LAYERS):
     """Enumerate ground positions and coplanar support centres, in base XY."""
     if gap is None:
         gap = 12. if buffer else 0.
@@ -622,6 +626,19 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
     if fixed:
         sites.extend((np.array(p['center'])+delta,p['top']) for p in tops
                      for delta in np.array([[8,0],[-8,0],[0,8],[0,-8]])@axis)
+    refinements = []
+    if fixed and label.startswith('N'):
+        # Search along each actual support face when its centre is obstructed.
+        # Stay within the support's 10 mm inset and the tray at the load centre.
+        for base in tops:
+            face = outline(base, True)
+            origin = np.asarray(base['center'])
+            for direction in np.vstack((np.eye(2), -np.eye(2))) @ rotation(base['yaw']):
+                for step in (12., 16., 20., 24.):
+                    xy = origin + step * direction
+                    if not inside(face, xy, MIN_MARGIN) or not inside(region, xy, MIN_MARGIN):
+                        break
+                    refinements.append((xy, base['top']))
     for i,p in enumerate(tops):
         for q in tops[:i]:
             if abs(p['top']-q['top']) <= LEVEL_TOL:
@@ -676,7 +693,9 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                             pos = mid.copy()
                             pos[dim] = edge[dim]
                             floor.append((pos@axis+center, 0.))
-            for xy,z in sites+floor:
+            # A new off-centre option must not push the load beyond the tray.
+            extra = [(xy,z) for xy,z in refinements if all(inside(region,pt) for pt in poly+xy)]
+            for xy,z in sites+extra+floor:
                 shape = np.float32(poly+xy)
                 candidate = dict(item,pose=pose,yaw=yaw,center=xy.tolist(),z=float(z),
                                  top=float(z+height))
@@ -711,6 +730,11 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                         if reject:
                             reject(candidate, str(exc))
                         continue
+                    if (label.startswith('N') and normal_layers is not None
+                            and state['layer'] > normal_layers):
+                        if reject:
+                            reject(candidate, f'일반 물체 {normal_layers}단 한도 초과')
+                        continue
                     fraction,margin = state['fraction'],state['margin']
                 elif not interior:
                     fraction,margin = support_metrics(bottom+xy,[region])
@@ -725,7 +749,9 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                 score = (100 if z else 0) - (0 if z else area(shape)*.002) - .065*(z+height)
                 score += .035*np.linalg.norm(xy-center)
                 if not buffer:
-                    score += (.001*area(bottom) if label[0]!='F' else 0.) + .12*margin + fraction
+                    score += .12*margin
+                    if not (z and (fixed or normal_layers is not None)):
+                        score += (.001*area(bottom) if label[0]!='F' else 0.) + fraction
                     if 'center' in item:
                         score -= .001*np.linalg.norm(xy-item['center'])
                 if not interior:
@@ -735,6 +761,8 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
                 if pose != item.get('pose',0):
                     score -= 1.
                 found.append(dict(candidate,score=float(score)))
+    if not buffer and label.startswith('N') and normal_layers is not None:
+        return sorted(found, key=lambda p: (not p['z'], -p['score']))
     return sorted(found,key=lambda p:-p['score'])
 
 
@@ -743,7 +771,7 @@ def priority(item):
     return {'H':1,'N':2,'F':3}.get(label,0)
 
 
-def batch(items, region, existing, *, gap=None):
+def batch(items, region, existing, *, gap=None, normal_layers=MAX_NORMAL_LAYERS):
     """Compare orderings within equal priority groups, keeping a narrow beam."""
     if len(items)>3:
         raise ValueError('한 회차에 최대 3개')
@@ -755,7 +783,7 @@ def batch(items, region, existing, *, gap=None):
         for item in order:
             expanded = []
             for done,pending,score in states:
-                plans = choices(item,region,existing+done,gap=gap)
+                plans = choices(item,region,existing+done,gap=gap,normal_layers=normal_layers)
                 expanded += [(done+[p],pending,score+p['score']) for p in plans[:2]]
                 expanded.append((done,pending+[item],score))
             states = sorted(expanded,key=lambda t:(len(t[0]),t[2]),reverse=True)[:3]

@@ -20,7 +20,7 @@ class Simulation:
 
     def unload(self, one=False):
         for item in sorted(self.buffer, key=priority):
-            plans = choices(item,self.regions[BOX],self.box)
+            plans = choices(item,self.regions[BOX],self.box,normal_layers=None)
             if plans:
                 self.box.append(dict(plans[0], zone=BOX))
                 self.buffer.remove(item)
@@ -38,7 +38,7 @@ class Simulation:
             raise ValueError('공급 수량 불일치')
         items = [dict(p,id=self.count+i+1) for i,p in enumerate(items)]
         ready = [p for p in items if p['code'][0] in 'NH']
-        plans, rest = batch(ready,self.regions[BOX],self.box)
+        plans, rest = batch(ready,self.regions[BOX],self.box,normal_layers=None)
         self.box.extend(dict(p,zone=BOX) for p in plans)
         for p in rest+[item for item in items if item not in ready]:
             options = choices(p,self.regions[BUFFER],self.buffer,buffer=True,gap=12)

@@ -138,7 +138,7 @@ def ranked_choices(data, tilted, saved, planning):
     return in_order()
 
 
-def review(folder, object_id, rviz, *, execution=False, batch=False):
+def review(folder, object_id, rviz, *, execution=False, batch=False, allow_missing=False):
     config = json.loads((folder/'workspace.json').read_text())
     plane = np.array(config['plane'])
     profile = pad_profile()
@@ -152,7 +152,14 @@ def review(folder, object_id, rviz, *, execution=False, batch=False):
         if object_id is not None and number != object_id:
             continue
         others = np.vstack([extra, *(p for i,p in clouds.items() if i != number)])
-        saved = partial(saved_grasp, folder, number, config, shapes, others, search=batch or execution or rviz, extra=extra/1000)
+        load_saved = partial(saved_grasp, folder, number, config, shapes, others, search=batch or execution or rviz, extra=extra/1000)
+        def saved(load=load_saved, index=number):
+            try:
+                return load()
+            except ValueError as exc:
+                if not allow_missing or str(exc) != f'물체 {index}의 복원 파지점 없음':
+                    raise
+                return []
         data = section(points, plane, spec=specs.get(number))
         if data is None:
             if batch:
