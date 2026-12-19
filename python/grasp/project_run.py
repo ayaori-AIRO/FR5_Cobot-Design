@@ -10,7 +10,7 @@ from scipy.spatial import ConvexHull
 import cv2
 import numpy as np
 
-from packing import (BOX, BUFFER, ROOT, has_geometry, batch, boundary, choices,
+from packing import (BOX, BUFFER, LOADING_GAP_MM, ROOT, has_geometry, batch, boundary, choices,
                      outline, priority, rotation, contacts, checked_stack, LEVEL_TOL, MIN_MARGIN, UnsupportedCenter)
 from pick_one import require
 from placement_pose import (PartialRoof, carried, confirm_carry, height, mask, observe_item,
@@ -312,10 +312,14 @@ class Project:
         self.items = {i:dict(self.specs[i],code=codes[i],id=base+i,source_id=i)
                       for i in order}
         ready = [p for p in self.items.values() if priority(p) in (1,2)]
-        plans,_ = batch(ready,boundary(self.configs[BOX]),self.in_zone(BOX))
+        plans,_ = batch(ready,boundary(self.configs[BOX]),self.in_zone(BOX),gap=LOADING_GAP_MM)
         self.preferred = {p['id']:p for p in plans}
         sequence = [p['source_id'] for p in plans]
-        return sorted(order,key=lambda i:(priority(self.items[i]),sequence.index(i) if i in sequence else 4))
+        # Keep priority 0 as the signal for bottom inspection. Only change pick order.
+        def pick_order(i):
+            rank = priority(self.items[i])
+            return (rank != 1, rank, sequence.index(i) if i in sequence else len(sequence))
+        return sorted(order, key=pick_order)
 
     def in_zone(self,zone):
         return [p for p in self.rows if p['zone']==zone]
@@ -327,6 +331,7 @@ class Project:
     def candidates(self, item, zone, scene, plane, payload, reject, search=None):
         region = boundary(scene.config)
         plans = choices(item,region,self.in_zone(zone),buffer=zone==BUFFER,fixed=True, reject=reject,
+                        gap=LOADING_GAP_MM if zone==BOX else None,
                         floor_cache=search.floor_cache if search else None)
         if zone == BOX:
             rank_loading(plans, region, self.preferred.get(item['id']), self.in_zone(BOX), scene.config)

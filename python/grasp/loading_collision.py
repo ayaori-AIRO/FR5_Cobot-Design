@@ -49,15 +49,20 @@ class Solid:
         self.lo, self.hi = self.xyz.min(0), self.xyz.max(0)
         self.faces = ConvexHull(self.xyz).equations
 
-    def intersects(self, vertices):
+    def intersects(self, vertices, *, gap_xy=0.):
         # Strict penetration. Coincident support faces are permitted.
-        if np.any(vertices.max(0) <= self.lo) or np.any(vertices.min(0) >= self.hi):
+        margin = np.array([gap_xy, gap_xy, 0.]) if gap_xy else 0.
+        if np.any(vertices.max(0)+margin <= self.lo) or np.any(vertices.min(0)-margin >= self.hi):
             return False
-        if np.any((vertices @ self.faces[:,:3].T + self.faces[:,3]).min(0) >= 0):
+        limit = gap_xy*np.linalg.norm(self.faces[:,:2],axis=1) if gap_xy else 0.
+        if np.any((vertices @ self.faces[:,:3].T + self.faces[:,3]).min(0) >= limit):
             return False
         # The origin is inside the Minkowski difference iff the solids overlap.
         diff = (vertices[:,None,:]-self.xyz).reshape(-1,3)
-        return ConvexHull(diff).equations[:,3].max() < -1e-8
+        faces = ConvexHull(diff).equations
+        # Horizontal support of a disk on each separating plane, no Z padding.
+        limit = gap_xy*np.linalg.norm(faces[:,:2],axis=1) if gap_xy else 0.
+        return (faces[:,3]-limit).max() < -1e-8
 
 
 @lru_cache(maxsize=1)
@@ -79,14 +84,17 @@ class SolidIndex:
     def __len__(self):
         return len(self.items)
 
-    def nearby(self, *clouds):
+    def nearby(self, *clouds, gap_xy=0.):
         lo = np.minimum.reduce([v.min(0) for v in clouds if v is not None])
         hi = np.maximum.reduce([v.max(0) for v in clouds if v is not None])
+        if gap_xy:
+            lo = lo - [gap_xy, gap_xy, 0.]
+            hi = hi + [gap_xy, gap_xy, 0.]
         far = np.any((self.hi <= lo) | (self.lo >= hi), axis=1)
         return [self.items[i] for i in np.flatnonzero(~far)]
 
 
-def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None, previous=None):
+def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None, previous=None, tool_gap=0.):
     rot, trans = pose[:3,:3], pose[:3,3]*1000
     camera = wrist_camera() @ rot.T + trans
     if tree is not None:
@@ -103,7 +111,7 @@ def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None,
         vertices, slices = pieces
         tool = vertices @ rot.T + trans
         if isinstance(solids, SolidIndex):
-            solids = solids.nearby(camera, tool, load)
+            solids = solids.nearby(camera, tool, load, gap_xy=tool_gap)
     for obj in solids or ():
         if obj.intersects(camera):
             raise ValueError(f'{label} 손목 카메라와 적재물 #{obj.number} 간섭')
@@ -115,9 +123,9 @@ def check_pose(label, pose, solids, pieces, load=None, released=None, tree=None,
     for obj in solids:
         if load is not None and obj.intersects(load):
             raise ValueError(f'{label} 이송 물체와 적재물 #{obj.number} 간섭')
-        if np.any(hi <= obj.lo) or np.any(lo >= obj.hi):
+        if not tool_gap and (np.any(hi <= obj.lo) or np.any(lo >= obj.hi)):
             continue
-        if any(obj.intersects(tool[s]) for s in slices):
+        if any(obj.intersects(tool[s], gap_xy=tool_gap) for s in slices):
             raise ValueError(f'{label} 그리퍼와 적재물 #{obj.number} 간섭')
 
 
@@ -133,10 +141,10 @@ def opening_models():
     return tuple(tool_model(parts(q)) for q in np.linspace(0., .93, 95))
 
 
-def check_opening(label, pose, solids):
+def check_opening(label, pose, solids, *, tool_gap=0.):
     if solids:
         for model in opening_models():
-            check_pose(label, pose, solids, model)
+            check_pose(label, pose, solids, model, tool_gap=tool_gap)
 
 
 def check_camera_path(above, drop, solids):

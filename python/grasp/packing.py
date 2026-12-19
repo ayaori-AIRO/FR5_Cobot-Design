@@ -13,6 +13,7 @@ SIZES = dict(B1=(70,45,40), B2=(80,42,45), B3=(72,58,55), B4=(66,66,70),
              C3=(72,110), C4=(80,45), HEX1=(52,70), HEX2=(62,50), HEX3=(69,90))
 ROOT = Path(__file__).resolve().parent
 BOX = '적재함'
+LOADING_GAP_MM = 2.  # Physical loading only. No inset at tray edges.
 BUFFER = '버퍼'
 
 
@@ -653,17 +654,22 @@ def choices(item, region, placed, *, buffer=False, fixed=False, gap=None, reject
             floor = [(xy@axis+center, 0.) for xy in np.array(np.meshgrid(*grid)).reshape(2,-1).T]
             if not buffer:
                 floor.extend((xy,0.) for xy in edge_centers(region,poly,refine=fixed))
+            padded = poly
             if gap:
-                offsets = np.array([[gap,gap],[gap,-gap],[-gap,gap],[-gap,-gap]])
+                if buffer:
+                    offsets = np.array([[gap,gap],[gap,-gap],[-gap,gap],[-gap,-gap]])
+                else:
+                    # Circumscribe a disk, keeping axial faces exactly gap mm away.
+                    theta = (np.arange(16)+.5)*math.pi/8
+                    offsets = np.column_stack((np.cos(theta),np.sin(theta))) @ axis
+                    offsets *= gap/math.cos(math.pi/16)
                 padded = cv2.convexHull(np.float32((poly[:,None,:]+offsets).reshape(-1,2))).reshape(-1,2)
-            else:
-                padded = poly
-                # The 16 mm grid can miss a tight fit. Try flush neighbours
-                # in tray coordinates, still subject to overlap and support checks.
+            if not buffer:
+                # Keep adjacent sites even when the 16 mm grid misses the gap.
                 for _, other, _ in scene:
                     bounds_xy = (other-center) @ axis.T
-                    low = bounds_xy.min(0)-local.max(0)
-                    high = bounds_xy.max(0)-local.min(0)
+                    low = bounds_xy.min(0)-local.max(0)-gap
+                    high = bounds_xy.max(0)-local.min(0)+gap
                     mid = (low+high)/2
                     for dim in (0, 1):
                         for edge in (low, high):
@@ -737,7 +743,7 @@ def priority(item):
     return {'H':1,'N':2,'F':3}.get(label,0)
 
 
-def batch(items, region, existing):
+def batch(items, region, existing, *, gap=None):
     """Compare orderings within equal priority groups, keeping a narrow beam."""
     if len(items)>3:
         raise ValueError('한 회차에 최대 3개')
@@ -749,7 +755,7 @@ def batch(items, region, existing):
         for item in order:
             expanded = []
             for done,pending,score in states:
-                plans = choices(item,region,existing+done)
+                plans = choices(item,region,existing+done,gap=gap)
                 expanded += [(done+[p],pending,score+p['score']) for p in plans[:2]]
                 expanded.append((done,pending+[item],score))
             states = sorted(expanded,key=lambda t:(len(t[0]),t[2]),reverse=True)[:3]

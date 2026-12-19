@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation
 import bottom_label
 import loading_collision as collision
 from camera import DEPTH_FRAMES, median_depth
+from packing import LOADING_GAP_MM
 from pick_one import (held_path, JAW, JOINTS, check_held, grip, gripper_state, opening,
                       plan_leg, pose_check, require, wait_arrival)
 from scanning import FEEDBACK_TIMEOUT, execute_once, retry_read, stationary_pose
@@ -363,7 +364,7 @@ def verify_pick_solids(legs, extra, solids, payload, plane, obstacles):
 
 
 def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, load,
-                    solids=(), released=None, tree=None):
+                    solids=(), released=None, tree=None, tool_gap=0.):
     label, goal, angle, tr = leg
     pieces = list(parts(angle))
     model = collision.tool_model(pieces)
@@ -375,7 +376,7 @@ def verify_transfer(leg, idx, start, support, source, dest, obstacles, floor_z, 
     for pose in sampled_poses(tr):
         cargo = bottom_label.transform(load, start, pose) if idx <= 3 else None
         collision.check_pose(label, pose, solids, model, cargo, released if idx >= 4 else None,
-                             tree, previous)
+                             tree, previous, tool_gap=tool_gap)
         previous = pose
         floor, gap = clearance(pose, plane, obstacles, pieces)
         require(min(floor, gap) >= MARGIN, f'{label} 그리퍼 간섭')
@@ -462,6 +463,7 @@ def build_route(planner, name, area, plane, payload, others, start, front, displ
 def _plan_route(planner, name, area, plane, payload, others, start, front, display, legs, extra,
                 move, *, bypass, direct, next_pick, search, verified):
     solids = collision.SolidIndex(area.solids)
+    tool_gap = LOADING_GAP_MM if name == BOX else 0.
     grasp = legs[1][1]
     support = bottom_label.support(payload, plane)
     src_z = np.min(support[:,2])/1000
@@ -494,7 +496,7 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
     # The drop pose is independent of the cruise height and return path.
     if 'opening' not in verified:
         with search.stage('collision_s'):
-            collision.check_opening("배치 개방", route[3][1], solids)
+            collision.check_opening("배치 개방", route[3][1], solids, tool_gap=tool_gap)
             check_closure(route[3][1], area.plane, obstacles)
         verified.add('opening')
     # Keep canonical stage indices for clearance checks, even without the ascent.
@@ -521,7 +523,7 @@ def _plan_route(planner, name, area, plane, payload, others, start, front, displ
             with search.stage('collision_s'):
                 tree = search.obstacle_tree(scene, released=index >= 5)
                 verify_transfer(leg, index, grasp, support, plane, area.plane, scene, floor_z, load,
-                                solids, area.released, tree)
+                                solids, area.released, tree, tool_gap if index in (3,4) else 0.)
             verified.add(key)
         transfers.append(leg)
         if index == 3:
